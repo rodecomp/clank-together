@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:main-ca27254
+    image: rodecomp/server:main-8efd465
   worker:
-    image: rodecomp/server:main-ca27254
+    image: rodecomp/server:main-8efd465
