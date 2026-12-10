@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Store } from '../src/server/db.js';
-import { Verifier } from '../src/server/verify.js';
+import { Verifier, bestResults, keepsOwnerRecord } from '../src/server/verify.js';
 import { reconcile } from '../src/shared/reconcile.js';
 
 // A header's template copy that one unit stops emitting (or emits differently) is not a regression
@@ -170,4 +170,45 @@ test('a function main no longer annotates is no regression', () => {
   assert.deepEqual(v.withoutHeaderCopies(found, new Map(), {}), []);
   v.repo = { git: () => { throw Object.assign(new Error('git broke'), { status: 128 }); } };
   assert.equal(v.withoutHeaderCopies(found, new Map(), {}).length, 2, 'main unknown: strict');
+});
+
+// A header function emitted by several units is recorded at its owner unit (symbols.unit, where the
+// original keeps it) when that copy is as good as the best one; a better copy elsewhere still wins.
+test('the owner unit copy wins a tie, never a worse one', () => {
+  const owner = 'Contents/Items/BarterMgr.cpp';
+  const check = (gameScore, ownerScore, ownerStatus = 'exact') => ({
+    units: [
+      { file: 'Client/GameMode.cpp', functions: [{ id: 'fn_00001', status: 'exact', score: gameScore }] },
+      { file: owner, functions: [{ id: 'fn_00001', status: ownerStatus, score: ownerScore }] },
+    ],
+  });
+  const ownerOf = (id) => (id === 'fn_00001' ? owner : null);
+  assert.equal(bestResults(check(1, 1), ownerOf).get('fn_00001').unit, owner);
+  assert.equal(bestResults(check(1, 1)).get('fn_00001').unit, 'Client/GameMode.cpp', 'without owners the first best copy stays');
+  assert.equal(bestResults(check(1, 0.98, 'mismatch'), ownerOf).get('fn_00001').unit, 'Client/GameMode.cpp');
+  const better = { units: [check(1, 1).units[1], { file: 'Client/GameMode.cpp', functions: [{ id: 'fn_00001', status: 'mismatch', score: 0.9 }] }] };
+  assert.equal(bestResults(better, ownerOf).get('fn_00001').unit, owner);
+});
+
+test('a record at the owner unit is kept unless the owner was compiled or a copy is strictly better', () => {
+  const owner = 'Contents/Items/BarterMgr.cpp';
+  const old = { file: owner, status: 'exact', score: 1 };
+  const other = new Set(['Client/GameMode.cpp']);
+  assert.equal(keepsOwnerRecord(old, { status: 'exact', score: 1 }, owner, other), true);
+  assert.equal(keepsOwnerRecord(old, { status: 'mismatch', score: 0.7 }, owner, other), true);
+  assert.equal(keepsOwnerRecord(old, { status: 'exact', score: 1 }, owner, new Set([owner])), false, 'owner compiled: its own result decides');
+  assert.equal(keepsOwnerRecord({ ...old, status: 'mismatch', score: 0.5 }, { status: 'mismatch', score: 0.8 }, owner, other), false, 'strictly better elsewhere replaces it');
+  assert.equal(keepsOwnerRecord({ ...old, file: 'Client/GameMode.cpp' }, { status: 'exact', score: 1 }, owner, other), false, 'only records held at the owner are protected');
+});
+
+test('a baseline refresh from another unit leaves an equal record at the owner unit', async (t) => {
+  const v = baselineFixture(t);
+  const { store } = v;
+  const owner = 'Contents/Items/BarterMgr.cpp';
+  const { symbol } = store.ensureSymbol({ kind: 'function', versionId: 'one', addr: 0x401000, size: 8, unit: owner });
+  store.run('INSERT INTO func_status (symbol_id, file, status, score, code_hash, commit_hash, updated_at) VALUES (?, ?, ?, 1, ?, ?, 0)', symbol.id, owner, 'exact', 'own', 'previous');
+  v.regressions = () => [{ id: symbol.id, file: v.unit }];
+  v.check = async () => ({ check: v.result({ id: symbol.id, status: 'exact', score: 1, codeHash: 'other' }) });
+  await v.refreshBaselines(v.result(), {}, 'header-copy');
+  assert.deepEqual({ ...store.get('SELECT file, code_hash FROM func_status WHERE symbol_id = ?', symbol.id) }, { file: owner, code_hash: 'own' });
 });

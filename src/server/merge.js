@@ -8,7 +8,7 @@ import { reconcile } from '../shared/reconcile.js';
 import { returnBatch, batchAttempts, settleBatch, retireSentBack, finishMatched, LIVE_STATES, holdFor } from './batches.js';
 import { withoutFunctions, functionRegions } from './split.js';
 import { addUnitsToCompileCommands, isUnit } from '../shared/project.js';
-import { RANK, bestResults, BIG_BATCH, BUILD_READY, BuildRetryError, deferBuild, clearBuildRetry, boundAddresses, virtualizedSummary } from './verify.js';
+import { RANK, bestResults, keepsOwnerRecord, ownerLookup, BIG_BATCH, BUILD_READY, BuildRetryError, deferBuild, clearBuildRetry, boundAddresses, virtualizedSummary } from './verify.js';
 
 // Small merges may compile together. Broad-header merges drain both lanes before starting,
 // and maintenance commits share the same exclusion boundary.
@@ -705,10 +705,13 @@ export class Merger {
     const compiledUnits = new Set(check.units.filter((u) => u.compiled).map((u) => u.file));
     const addressOf = boundAddresses(check, this.store.symbolMap(v.id));
     const hardConflicts = hardReferenceConflicts(rec);
-    for (const [id, { f, unit }] of bestResults(check)) {
+    const ownerOf = ownerLookup(this.store);
+    for (const [id, { f, unit }] of bestResults(check, ownerOf)) {
       // A status measured in a unit this check did not compile is not lowered from a partial view.
-      const old = this.store.get('SELECT status, file FROM func_status WHERE symbol_id = ?', id);
+      const old = this.store.get('SELECT status, score, file FROM func_status WHERE symbol_id = ?', id);
       if (old && !compiledUnits.has(old.file) && RANK[old.status] > RANK[f.status]) continue;
+      // Nor moved off its owner unit by an equal copy from another unit.
+      if (keepsOwnerRecord(old, f, ownerOf(id), compiledUnits)) continue;
       recordFunctionStatus(this.store, f, unit, { commit, version: comparisonVersion ?? v.id, effectiveHash: resolvedEffectiveHash(f, addressOf), hardConflicts, confirmed: confirmedIds.has(id) });
       // An imported sub_<address> is a placeholder, not a curated symbol name.
       if (f.demangled) this.store.run(`UPDATE symbols SET name = ? WHERE id = ?

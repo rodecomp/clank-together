@@ -183,17 +183,43 @@ export const RANK = { [STATUS.EXACT]: 3, [STATUS.UNRESOLVED]: 2, [STATUS.MISMATC
 
 /**
  * One result per function: templates and inline functions are compiled in every unit that uses
- * them (and folded in the binary), so a function counts with its best compiled copy.
+ * them (and folded in the binary), so a function counts with its best compiled copy. On a tie
+ * (same status, scores within 1e-4) the copy of its owner unit (`ownerOf(id)`, symbols.unit: where
+ * the original keeps it) wins, so a copy the linker discards elsewhere is not the one recorded.
  */
-export function bestResults(check) {
+export function bestResults(check, ownerOf = null) {
   const best = new Map();
   for (const u of check.units) {
     for (const f of u.functions) {
       const b = best.get(f.id);
-      if (!b || RANK[f.status] > RANK[b.f.status] || (RANK[f.status] === RANK[b.f.status] && f.score > b.f.score)) best.set(f.id, { f, unit: u.file });
+      if (!b || RANK[f.status] > RANK[b.f.status]) {
+        best.set(f.id, { f, unit: u.file });
+      } else if (RANK[f.status] === RANK[b.f.status]) {
+        const owner = ownerOf?.(f.id);
+        const tie = Math.abs(f.score - b.f.score) <= 1e-4;
+        if (tie ? owner === u.file && b.unit !== owner : f.score > b.f.score) best.set(f.id, { f, unit: u.file });
+      }
     }
   }
   return best;
+}
+
+/**
+ * Whether a recorded status held at the function's owner unit stays when a check did not compile
+ * that unit: only a strictly better copy from another unit replaces it.
+ */
+export function keepsOwnerRecord(old, f, owner, compiled) {
+  if (!old || !owner || old.file !== owner || compiled.has(owner)) return false;
+  return RANK[f.status] < RANK[old.status] || (RANK[f.status] === RANK[old.status] && f.score <= old.score + 1e-4);
+}
+
+/** symbols.unit per function ID, read once per call. */
+export function ownerLookup(store) {
+  const cache = new Map();
+  return (id) => {
+    if (!cache.has(id)) cache.set(id, store.get('SELECT unit FROM symbols WHERE id = ?', id)?.unit ?? null);
+    return cache.get(id);
+  };
 }
 
 export class Verifier {
@@ -854,10 +880,12 @@ export class Verifier {
     const addressOf = boundAddresses(main, this.store.symbolMap(version));
     const hardConflicts = hardReferenceConflicts(rec);
     let changed = 0;
-    for (const [id, { f, unit }] of bestResults(main)) {
+    const ownerOf = ownerLookup(this.store);
+    for (const [id, { f, unit }] of bestResults(main, ownerOf)) {
       if (!compiled.has(unit)) continue;
       const old = this.store.get('SELECT file, status, score, code_hash, comparison_version FROM func_status WHERE symbol_id = ?', id);
       if (old && !compiled.has(old.file) && RANK[old.status] > RANK[f.status]) continue;
+      if (keepsOwnerRecord(old, f, ownerOf(id), compiled)) continue;
       const stale = old && (old.status !== f.status || Math.abs(old.score - f.score) > 1e-4 || old.code_hash !== (f.codeHash ?? old.code_hash));
       // Fresh comparisons refresh evidence even when the score and code are unchanged. A missing
       // or no-address result must not leave an older measurement attached to the updated status.
