@@ -670,7 +670,10 @@ test('committing files that are already on main is a no-op, not an error', () =>
 test('a header batch is verified on its own units and merged with every includer compiled', async () => {
   await activeUser('hdrauthor');
   const user = ctx.accounts.byName('hdrauthor');
-  for (const u of ['src/inc_a.cpp', 'src/inc_b.cpp', 'src/inc_c.cpp']) ctx.store.run('INSERT OR IGNORE INTO unit_deps (unit, header) VALUES (?, ?)', u, 'src/shared.h');
+  const includers = ['src/inc_a.cpp', 'src/inc_b.cpp', 'src/inc_c.cpp'];
+  for (const u of includers) ctx.store.run('INSERT OR IGNORE INTO unit_deps (unit, header) VALUES (?, ?)', u, 'src/shared.h');
+  // A recorded includer counts only while the build has it (includersOf): the units exist on main.
+  ctx.repo.commitFiles(Object.fromEntries(includers.map((u) => [u, 'int f();\n'])), 'header includers', 'x <x@y.invalid>');
   const files = { 'src/inc_a.cpp': 'int a() { return 1; }\n', 'src/shared.h': 'struct S { int x; };\n' };
   const batch = Number(ctx.store.run(`INSERT INTO batches (user_id, base_commit, files_json, state, created_at, result_json) VALUES (?, ?, ?, 'open', ?, ?)`, user.id, ctx.repo.head(), JSON.stringify(files), now(), JSON.stringify({ mergedFiles: files })).lastInsertRowid);
   const unit = (file) => ({ file, compiled: true, includes: ['src/shared.h'], bindings: {}, lintErrors: [], unannotated: [], inferred: [], errors: [], functions: [], inputs: { names: [], symbols: [] } });
