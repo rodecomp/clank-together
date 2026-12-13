@@ -1719,18 +1719,24 @@ async function openAttempt(id) {
   $('attempt-title').textContent = `${t?.demangled || identity?.name || identity?.id || `Attempt #${a.id}`}`;
   const measurement = claimed ? 'no handwritten source submitted; byte matching does not apply' : `${a.score === null ? 'unmeasured' : `${(a.score * 100).toFixed(1)}% of bytes`} · size ${t?.size?.ours ?? '?'} / ${t?.size?.original ?? '?'}`;
   $('attempt-meta').textContent = `#${a.id} by ${a.author} · ${identity?.id ? `${identity.id} · ` : ''}${a.state.replace('_', ' ')} · ${measurement} · base ${a.baseCommit.slice(0, 10)}`;
-  const n = (v) => (a.peerReviews ?? []).filter((p) => p.verdict === v).length;
+  const reviews = a.peerReviews ?? [];
+  let same = 0;
+  let different = 0;
+  for (const review of reviews) {
+    if (review.verdict === 'same') same += review.weight;
+    if (review.verdict === 'different') different += review.weight;
+  }
   const vm = $('attempt-verdicts');
-  vm.replaceChildren(el('span', 'same'), pips(n('same'), 0, a.peerRequired ?? 5), el('span', 'different'), pips(0, n('different'), 0));
+  vm.replaceChildren(el('span', 'same'), pips(same, 0, a.peerRequired ?? 5), el('span', 'different'), pips(0, different, 0));
 
   const r = $('attempt-result');
   r.replaceChildren(el('p', f.summary || ''));
   if (a.changedHeaders.length) r.append(el('p', `Changes headers: ${a.changedHeaders.join(', ')}`, 'warn'));
   if (a.claim) r.append(el('p', `Claimed: needs no decompilation (${a.claim.category}). Reason (untrusted): ${a.claim.reason}`, 'warn'));
-  if (a.peerReviews?.length) {
+  if (reviews.length) {
     const d = el('details', null, 'fold');
     d.open = true;
-    d.append(el('summary', `Peer verdicts (${a.peerReviews.length})`), table(['Reviewer', 'Verdict', 'Reason (untrusted)'], a.peerReviews.map((p) => [p.reviewer, status(p.verdict === 'same' ? 'exact' : 'revoked'), p.reason?.text ?? ''])));
+    d.append(el('summary', `Peer verdicts (${reviews.length})`), table(['Reviewer', 'Verdict', 'Weight', 'Reason (untrusted)'], reviews.map((p) => [p.reviewer, status(p.verdict === 'same' ? 'exact' : 'revoked'), p.weight, p.reason?.text ?? ''])));
     r.append(d);
   }
 
