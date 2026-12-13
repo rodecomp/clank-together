@@ -1596,7 +1596,7 @@ export function createApp(ctx) {
         return res.end(script);
       }
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname.startsWith('/download/')) return serveDownload(url.pathname.slice(10), req, res);
-      if (req.method === 'GET' && !url.pathname.startsWith('/api/')) return serveStatic(url.pathname, res);
+      if (req.method === 'GET' && !url.pathname.startsWith('/api/')) return await serveStatic(url.pathname, res);
       const m = router.match(req.method, url.pathname);
       if (!m) throw new HttpError(404, 'not found');
       const result = await m.handler({ req, res, params: m.params, query: url.searchParams });
@@ -1687,17 +1687,34 @@ function serveDownload(name, req, res) {
 const STATIC = { '/': 'index.html', '/review': 'index.html', '/app.js': 'app.js', '/match-map.js': 'match-map.js', '/binary-map-geometry.js': 'binary-map-geometry.js', '/binary-map.js': 'binary-map.js', '/style.css': 'style.css', '/favicon.svg': 'favicon.svg' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
 
-function serveStatic(pathname, res) {
+let webRelease;
+let assetVersion;
+
+async function serveStatic(pathname, res) {
   const file = STATIC[pathname];
   if (!file) {
     res.writeHead(404, { 'content-type': 'text/plain' });
     return res.end('not found');
+  }
+  let html;
+  if (file === 'index.html') {
+    // Docker restarts the process; a live release can instead switch the web directory symlink.
+    const release = process.env.TD_WEB_DIR ? await fs.promises.realpath(WEB_DIR) : WEB_DIR;
+    if (release !== webRelease) {
+      webRelease = release;
+      assetVersion = crypto.randomBytes(8).toString('hex');
+    }
+    const version = assetVersion;
+    const template = await fs.promises.readFile(path.join(release, file), 'utf8');
+    html = template.replace(/(src|href)="(\/[^"?]+\.(?:js|css|svg))"/g, `$1="$2?v=${version}"`);
+    res.setHeader('cache-control', 'no-store');
   }
   res.writeHead(200, {
     'content-type': TYPES[path.extname(file)],
     'content-security-policy': "default-src 'self'; style-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'",
     'x-content-type-options': 'nosniff',
   });
+  if (html !== undefined) return res.end(html);
   fs.createReadStream(path.join(WEB_DIR, file)).pipe(res);
 }
 
