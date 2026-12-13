@@ -1629,7 +1629,7 @@ export function createApp(ctx) {
 }
 
 function mapMeasurementCurrent(row, version) {
-  return row.comparison_version === version && row.comparison_addr === row.addr && row.comparison_size === row.size;
+  return row.comparison_version === version && row.comparison_addr === row.addr && row.comparison_size >= row.size;
 }
 
 // Public downloads: td binaries (tools/build-td output) and Dockerfile.clank, published to <dataDir>/downloads.
