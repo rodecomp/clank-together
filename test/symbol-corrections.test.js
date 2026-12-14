@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store, hashToken, now } from '../src/server/db.js';
 import { Accounts } from '../src/server/accounts.js';
+import { Verifier } from '../src/server/verify.js';
 import { createApp, DEFAULT_CONFIG } from '../src/server/app.js';
 import { Workspace } from '../src/client/workspace.js';
 import { correctSymbol, refreshSymbols } from '../src/client/ops.js';
@@ -60,6 +61,31 @@ async function fixture(t) {
   const events = () => store.all("SELECT user_id, type, data FROM events WHERE type = 'symbol_corrected' ORDER BY id").map((event) => ({ ...event, data: JSON.parse(event.data) }));
   return { store, symbols, maintainer, contributor, post, snapshot, state, events, base, dir };
 }
+
+test('idle verifier revisits a corrected size at the same HEAD, including after restart', async (t) => {
+  const { store, symbols, post, dir } = await fixture(t);
+  const file = 'src/functions.cpp';
+  store.run("UPDATE func_status SET comparison_version='current', comparison_addr=0x401000, comparison_size=16 WHERE symbol_id=?", symbols[0]);
+  const calls = [];
+  const worker = () => {
+    const v = new Verifier({ store, config: { dataDir: dir } });
+    v.baselineAt = new Map([[file, 'current:head']]);
+    v.remeasure = async (files) => calls.push(...files.filter((f) => !v.baselineAt.has(f)));
+    return v;
+  };
+  const v = worker();
+  v.pump();
+  assert.deepEqual(calls, []);
+  assert.equal((await post(symbols[0], { size: 15, reason: 'Trailing padding' })).status, 200);
+  v.pump();
+  v.pump();
+  assert.deepEqual(calls, [file]);
+  worker().pump();
+  assert.deepEqual(calls, [file, file]);
+  store.run('UPDATE func_status SET comparison_size=15 WHERE symbol_id=?', symbols[0]);
+  worker().pump();
+  assert.deepEqual(calls, [file, file]);
+});
 
 test('decorated corrections require maintainer authorization and session CSRF', async (t) => {
   const f = await fixture(t);

@@ -422,7 +422,10 @@ export class Verifier {
         }
         return row;
       });
-      if (!b) return;
+      if (!b) {
+        if (!this.running && !this.merger?.busy && !this.checks?.running) this.refreshCorrectedSize();
+        return;
+      }
       this.running++;
       if (b.kind === 'maintenance') this.runningMaintenance++;
       // A maintenance batch verifies and merges in one step (maintenance.js).
@@ -838,6 +841,27 @@ export class Verifier {
     }
     this.rememberCheck(batch.id, result);
     return result;
+  }
+
+  // The comparison itself is the durable queue: size corrections can arrive from another
+  // process without changing HEAD. Rotate past broken units and retry them on a later pass.
+  refreshCorrectedSize() {
+    const revision = this.store.getMeta('symbolCorrectionsRevision');
+    if (this.sizeRevision === revision && now() < this.nextSizeScan) return;
+    this.sizeRevision = revision;
+    this.nextSizeScan = now() + 60_000;
+    const row = this.store.get(`SELECT f.file FROM func_status f
+      JOIN versions v ON v.id = f.comparison_version AND v.is_current = 1
+      JOIN symbol_addresses a ON a.symbol_id = f.symbol_id AND a.version_id = v.id
+      WHERE a.addr = f.comparison_addr AND a.size IS NOT NULL AND a.size IS NOT f.comparison_size
+        AND f.file IS NOT NULL ORDER BY f.file <= ?, f.file LIMIT 1`, this.lastSizeFile ?? '');
+    if (!row) return;
+    this.lastSizeFile = row.file;
+    this.baselineAt?.delete(row.file);
+    this.running++;
+    this.remeasure([row.file], 'corrected-size')
+      .catch((e) => this.log.error(`remeasuring ${row.file}: ${e.message}`))
+      .finally(() => { this.running--; });
   }
 
   /**
