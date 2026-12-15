@@ -1,5 +1,6 @@
 import { addLocalVtableCandidate } from './local-vtables.js';
 import { addLocalDataCandidate } from './local-data.js';
+import { addCompanionCandidate } from './local-companions.js';
 
 // Anonymous namespace tags change across MSVC builds. This index finds candidates,
 // never bindings: two units may use the same class name for entirely different types.
@@ -17,6 +18,7 @@ export function decoratedNameIndex(rows) {
     names.set(name, id);
     addLocalVtableCandidate(names, name, id);
     addLocalDataCandidate(names, { decorated: name, id });
+    addCompanionCandidate(names, { decorated: name, id });
     if (!constructorTag(name)) continue;
     const key = candidateKey(name);
     names.set(key, names.has(key) ? null : id);

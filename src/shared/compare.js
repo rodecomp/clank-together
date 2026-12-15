@@ -8,6 +8,7 @@ import { compareX86Handler } from './x86-eh.js';
 import { localConstructorLookup } from './local-constructors.js';
 import { localVtableLookup } from './local-vtables.js';
 import { createLocalDataLookup } from './local-data.js';
+import { createCompanionLookup } from './local-companions.js';
 import { createLocalCodeProof } from './local-code.js';
 import { reachOf } from './reach.js';
 import { selfcheckFunction } from './selfcheck.js';
@@ -201,7 +202,8 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
   const localConstructor = localConstructorLookup(obj, objFns, pe, symbols, nameIndex, bindings);
   const localTable = localVtableLookup({ obj, functions: objFns, pe, symbols, nameIndex, bindings, unitObj, locals: local });
   const localData = createLocalDataLookup({ obj, unitObj, symbols, nameIndex, functions: objFns, bindings });
-  const resolve = (name) => bindings.get(name) ?? nameIndex.get(name) ?? localConstructor(name) ?? localTable(name) ?? localData(name);
+  const companion = createCompanionLookup({ functions: objFns, bindings, symbols, nameIndex });
+  const resolve = (name) => bindings.get(name) ?? nameIndex.get(name) ?? localConstructor(name) ?? localTable(name) ?? localData(name) ?? companion(name);
   const withLocalNames = (fn) =>
     fn.relocs.some((r) => local.has(r.symbol?.name)) ? { ...fn, relocs: fn.relocs.map((r) => (local.has(r.symbol?.name) ? { ...r, symbol: { ...r.symbol, name: qualify(r.symbol.name) } } : r)) } : fn;
   const eh = !obj.is64 && !pe.is64 ? { obj, functions: objFns, pe, known: (name) => symbols.get(resolve(qualify(name)))?.addr } : null;
