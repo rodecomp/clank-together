@@ -7,7 +7,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { Api } from './api.js';
 import { Workspace, sha256File } from './workspace.js';
 import { PEImage } from '../shared/pe.js';
-import { checkUnits, summarizeCheck } from '../shared/check.js';
+import { checkUnits, summarizeCheck, markCopies } from '../shared/check.js';
 import { reconcile } from '../shared/reconcile.js';
 import { lintSubmission, matchesAny } from '../shared/lint.js';
 import { isUnit, loadToolchainLock, scanAnnotations, unitSettings } from '../shared/project.js';
@@ -320,7 +320,7 @@ export async function check(ws, files, { wait = true, includers = false, strict 
     selfcheck,
   });
   const rec = reconcile(result, ws.symbols, ws.pe);
-  return summarizeCheck(result, rec, new Set(targets));
+  return markCopies(summarizeCheck(result, rec, new Set(targets)), ws.symbols);
 }
 
 /** A detached worktree at HEAD under .td/, updated on each use. */
@@ -356,6 +356,7 @@ async function remoteCheck(ws, targets, { wait = true, explicit = false } = {}) 
     throw e;
   }
   if (r.gate === 'conflict') throw new Error(`your changes conflict with newer work on main (${r.conflicts.join(', ')}); run td sync and merge`);
+  if (r.units && fs.existsSync(ws.symbolsFile)) markCopies(r, ws.symbols);
   return { ...r, compiledOn: 'server' };
 }
 

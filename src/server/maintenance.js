@@ -13,6 +13,7 @@ import { isUnit, addUnitsToCompileCommands, removeUnitsFromCompileCommands, move
 import { bestResults, BuildRetryError, compilerCrashed, deferBuild, clearBuildRetry, boundAddresses, virtualizedSummary } from './verify.js';
 import { resolvedEffectiveHash, resolvedEffectiveParts, hashEffectiveParts } from '../shared/compare.js';
 import { foldedErrors } from '../shared/folded.js';
+import { dropUnitDefs, moveUnitDefs } from './linked.js';
 
 /**
  * A unit's unbound file-local statics are named after its object (Dir/Unit.obj|kSecret): main's
@@ -228,11 +229,13 @@ export class Maintenance {
     const commit = this.repo.commitFiles(filesToCommit, message, `${author} <${author.replace(/[^A-Za-z0-9_.-]/g, '_')}@users.clank-together.invalid>`);
     if (listed) this.project.compile.units = listed.units;
     for (const unit of deletedUnits) this.store.run('DELETE FROM unit_deps WHERE unit = ?', unit);
+    dropUnitDefs(this.store, deletedUnits);
     // A moved unit takes what is recorded under its old path along: the functions that belong to it
     // (their tasks and regions follow symbols.unit) and file region claims.
     this.store.tx(() => {
       for (const [to, from] of moves) {
         this.store.run('UPDATE symbols SET unit = ? WHERE unit = ?', to, from);
+        moveUnitDefs(this.store, to, from);
         this.store.run(`UPDATE OR IGNORE region_claims SET key = ? WHERE kind = 'unit' AND key = ?`, to, from);
         this.store.run(`DELETE FROM region_claims WHERE kind = 'unit' AND key = ?`, from);
       }

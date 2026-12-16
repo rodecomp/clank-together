@@ -207,6 +207,15 @@ CREATE TABLE IF NOT EXISTS unit_deps (
 );
 CREATE INDEX IF NOT EXISTS unit_deps_header ON unit_deps(header);
 
+-- The external functions each unit of main defines (decorated names, from its compiled object):
+-- the linker keeps the copy of the first unit in compile.json order (linked.js).
+CREATE TABLE IF NOT EXISTS unit_defs (
+  unit TEXT NOT NULL,
+  decorated TEXT NOT NULL,
+  PRIMARY KEY (unit, decorated)
+);
+CREATE INDEX IF NOT EXISTS unit_defs_decorated ON unit_defs(decorated);
+
 -- The original functions as text (Ghidra export): assembly with symbol names, and pseudocode.
 CREATE TABLE IF NOT EXISTS original_code (
   version_id TEXT NOT NULL,
@@ -326,6 +335,9 @@ export function hardReferenceConflicts(rec) {
 
 /** Record one main result and its measurement together; a non-comparison clears old evidence. */
 export function recordFunctionStatus(store, f, unit, { commit, version, effectiveHash, hardConflicts, confirmed = false }) {
+  // Every consumer of func_status (progress, stats, improvable, credits, regressions, match history)
+  // relies on this: a discarded copy is information for its author, never a function's status.
+  if (f.status === STATUS.COPY) throw new Error(`${f.id}: a discarded copy is never recorded`);
   const measured = f.addr != null && f.size?.ours != null && Object.hasOwn(f, 'differingBytes');
   const originalSize = measured ? f.size.original ?? null : null;
   let comparison = null;

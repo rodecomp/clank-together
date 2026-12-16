@@ -19,6 +19,9 @@ export const STATUS = {
   MISMATCH: 'mismatch',
   MISSING: 'missing', // annotated, but the compiler emitted no such function
   NO_ADDRESS: 'no_address', // annotated ID has no address in the current target version
+  // A copy the linker discards: another unit, first in link order, defines the function too. Shown
+  // for information only, never recorded, scored or counted.
+  COPY: 'copy',
 };
 
 export const NO_BASE_RELOC = 'original has no absolute pointer at this offset';
@@ -263,7 +266,9 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
 
   const boundSymbols = new Set([...bindings.keys(), ...byAnn.values()]);
   const unannotated = [...objFns.keys()].filter((n) => !boundSymbols.has(n) && !isCompilerGenerated(n));
-  return { file, functions, folded, bindings: Object.fromEntries(bindings), inferred: dedupeInferred(inferred), unannotated, errors };
+  // The external functions this object defines: the linker keeps the first object's copy (linked.js).
+  const defined = [...objFns.values()].filter((f) => !f.isStatic).map((f) => f.name);
+  return { file, functions, folded, bindings: Object.fromEntries(bindings), inferred: dedupeInferred(inferred), unannotated, errors, defined };
 }
 
 /**

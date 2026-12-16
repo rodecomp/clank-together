@@ -23,6 +23,7 @@ import { className } from './grouping.js';
 import { now, hardReferenceConflicts, recordFunctionStatus } from './db.js';
 import { returnBatch, batchAttempts, settleBatch, holdFor, finishMatched, AUTHOR_HOLD_MS } from './batches.js';
 import { analyzeInWorkers, bindGlobalsInWorkers } from './analyze.js';
+import { linkedLookup } from './linked.js';
 import { foldedErrors } from '../shared/folded.js';
 import { virtualizedChanges } from '../shared/virtualized.js';
 import { x86InsnLength } from '../shared/x86len.js';
@@ -179,18 +180,28 @@ export function deferBuild(store, batchId, error, { merge = false } = {}) {
   });
 }
 
-export const RANK = { [STATUS.EXACT]: 3, [STATUS.UNRESOLVED]: 2, [STATUS.MISMATCH]: 1, [STATUS.MISSING]: 0, [STATUS.NO_ADDRESS]: 0 };
+export const RANK = { [STATUS.EXACT]: 3, [STATUS.UNRESOLVED]: 2, [STATUS.MISMATCH]: 1, [STATUS.MISSING]: 0, [STATUS.NO_ADDRESS]: 0, [STATUS.COPY]: -1 };
 
 /**
- * One result per function: templates and inline functions are compiled in every unit that uses
- * them (and folded in the binary), so a function counts with its best compiled copy. On a tie
- * (same status, scores within 1e-4) the copy of its owner unit (`ownerOf(id)`, symbols.unit: where
- * the original keeps it) wins, so a copy the linker discards elsewhere is not the one recorded.
+ * One result per function. Templates and inline functions are compiled in every unit that uses
+ * them, and the linker keeps the copy of the first unit in link order: when `linkedOf(id,
+ * decorated)` (linked.js) knows that unit, only its copy counts (`linked: true`), and a check that
+ * did not compile it has no result for the function. Unknown: the best compiled copy counts; on a
+ * tie (same status, scores within 1e-4) the copy of its owner unit (`ownerOf(id)`, symbols.unit) wins.
  */
-export function bestResults(check, ownerOf = null) {
+export function bestResults(check, ownerOf = null, linkedOf = null) {
   const best = new Map();
+  const linked = new Map();
   for (const u of check.units) {
     for (const f of u.functions) {
+      if (linkedOf) {
+        let owner = linked.get(f.id);
+        if (owner === undefined) linked.set(f.id, (owner = linkedOf(f.id, f.symbol ?? null) ?? null));
+        if (owner) {
+          if (u.file === owner && u.compiled) best.set(f.id, { f, unit: u.file, linked: true });
+          continue;
+        }
+      }
       const b = best.get(f.id);
       if (!b || RANK[f.status] > RANK[b.f.status]) {
         best.set(f.id, { f, unit: u.file });
@@ -655,7 +666,7 @@ export class Verifier {
     for (const id of before) {
       if (after.has(id) || held.has(id)) continue;
       if (!this.store.get('SELECT 1 FROM symbol_addresses WHERE symbol_id = ? AND version_id = ?', id, v.id)) continue; // not in this build
-      if (this.store.get('SELECT 1 FROM symbols WHERE id = ? AND skip_reason IS NOT NULL', id)) continue; // accepted as needing no source
+      if (this.store.get('SELECT 1 FROM symbols WHERE id = ? AND (skip_reason IS NOT NULL OR library = 1)', id)) continue; // accepted as needing no source, or library code
       const t = this.store.get('SELECT * FROM tasks WHERE symbol_id = ?', id);
       if (t && ((t.state === 'leased' && t.lease_user === userId) || this.regions?.covers({ id: userId }, t))) continue;
       try {
@@ -905,11 +916,11 @@ export class Verifier {
     const hardConflicts = hardReferenceConflicts(rec);
     let changed = 0;
     const ownerOf = ownerLookup(this.store);
-    for (const [id, { f, unit }] of bestResults(main, ownerOf)) {
+    for (const [id, { f, unit, linked }] of bestResults(main, ownerOf, linkedLookup(this.store, this.project, main))) {
       if (!compiled.has(unit)) continue;
       const old = this.store.get('SELECT file, status, score, code_hash, comparison_version FROM func_status WHERE symbol_id = ?', id);
-      if (old && !compiled.has(old.file) && RANK[old.status] > RANK[f.status]) continue;
-      if (keepsOwnerRecord(old, f, ownerOf(id), compiled)) continue;
+      if (!linked && old && !compiled.has(old.file) && RANK[old.status] > RANK[f.status]) continue;
+      if (!linked && keepsOwnerRecord(old, f, ownerOf(id), compiled)) continue;
       const stale = old && (old.status !== f.status || Math.abs(old.score - f.score) > 1e-4 || old.code_hash !== (f.codeHash ?? old.code_hash));
       // Fresh comparisons refresh evidence even when the score and code are unchanged. A missing
       // or no-address result must not leave an older measurement attached to the updated status.
@@ -931,12 +942,18 @@ export class Verifier {
    * `revised` are the functions the submission itself revises: they go to peer review, so a lower
    * score there is for reviewers to judge, not a regression; losing an exact match still is. */
   regressions(check, files = {}, moves = new Map(), revised = new Set()) {
-    const results = new Map([...bestResults(check)].map(([id, b]) => [id, b.f]));
+    const linkedOf = linkedLookup(this.store, this.project, check);
+    const best = bestResults(check, null, linkedOf);
+    const results = new Map([...best].map(([id, b]) => [id, b.f]));
     const compiledFiles = new Set(check.units.flatMap((u) => (moves.has(u.file) ? [u.file, moves.get(u.file)] : [u.file])));
+    const compiledUnits = new Set(check.units.filter((u) => u.compiled).map((u) => u.file));
     const out = [];
     // An accepted "no decompile" claim retires the function: removing its old annotation is the fix.
     for (const row of this.store.all(`SELECT symbol_id, file, status, score, confirmed FROM func_status WHERE (status IN ('exact', 'match_unresolved') OR confirmed = 1) AND symbol_id NOT IN (SELECT symbol_id FROM tasks WHERE state = 'skipped')`)) {
       if (!compiledFiles.has(row.file)) continue;
+      // The copy the linker keeps comes from a unit this check did not compile: the record stays.
+      const owner = results.has(row.symbol_id) ? null : linkedOf(row.symbol_id, null);
+      if (owner && !compiledUnits.has(owner)) continue;
       const now_ = results.get(row.symbol_id);
       // Exact and match_unresolved are the same bytes: whether a referenced label resolves depends
       // on which other units this check compiled, not on the change.
@@ -949,15 +966,18 @@ export class Verifier {
         out.push({ id: row.symbol_id, file: row.file, was: 'peer-confirmed', now: `changed (score ${(row.score * 100).toFixed(1)}% -> ${(now_.score * 100).toFixed(1)}%)` });
       }
     }
-    return this.withoutHeaderCopies(out, results, files);
+    return this.withoutHeaderCopies(out, results, files, new Set([...best].filter(([, b]) => b.linked).map(([id]) => id)));
   }
 
   // A template or inline function defined in a header is emitted by every unit that uses it, and
   // main keeps its best copy, recorded at one of those units. Editing that unit can drop or vary its
   // copy while the others stay as they were: no regression unless the header itself changed (and
-  // then "removed" only when its annotation is gone from the header).
-  withoutHeaderCopies(found, results, files) {
+  // then "removed" only when its annotation is gone from the header). A function whose linked copy
+  // (`linked`: the copy the linker keeps, compiled by this check) got worse is no such case.
+  withoutHeaderCopies(found, results, files, linked = new Set()) {
     if (!found.length) return found;
+    const kept = found.filter((r) => linked.has(r.id));
+    if (kept.length) return [...kept, ...this.withoutHeaderCopies(found.filter((r) => !linked.has(r.id)), results, files)];
     const defined = new Map();
     for (const r of found) if (results.get(r.id)?.file) defined.set(r.id, results.get(r.id).file);
     const unknown = found.filter((r) => !defined.has(r.id)).map((r) => r.id);
@@ -1335,8 +1355,9 @@ export class Verifier {
     for (const w of annWarnings) feedback.warnings.push(`${w.file}:${w.line} ${w.message}`);
     const failed = check.units.filter((u) => !u.compiled);
     // A function defined in a header is emitted by every includer that instantiates it, sometimes
-    // with other template arguments: judge it by its best copy, as main records it (bestResults).
-    const best = bestResults(check).get(targetId);
+    // with other template arguments: judge it by the copy the linker keeps, as main records it
+    // (bestResults); by its best copy when that unit is unknown or was not compiled here.
+    const best = bestResults(check, null, linkedLookup(this.store, this.project, check)).get(targetId) ?? bestResults(check).get(targetId);
     const target = best ? { ...best.f, file: best.unit } : undefined;
     const regressions = failed.length || allowRegressions ? [] : this.regressions(check, files, new Map(), new Set([targetId, ...revised]));
 

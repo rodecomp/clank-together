@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Store } from '../src/server/db.js';
 import { Verifier, bestResults, keepsOwnerRecord } from '../src/server/verify.js';
+import { linkedOwners } from '../src/server/linked.js';
+import { markCopies } from '../src/shared/check.js';
 import { reconcile } from '../src/shared/reconcile.js';
 
 // A header's template copy that one unit stops emitting (or emits differently) is not a regression
@@ -188,6 +190,45 @@ test('the owner unit copy wins a tie, never a worse one', () => {
   assert.equal(bestResults(check(1, 0.98, 'mismatch'), ownerOf).get('fn_00001').unit, 'Client/GameMode.cpp');
   const better = { units: [check(1, 1).units[1], { file: 'Client/GameMode.cpp', functions: [{ id: 'fn_00001', status: 'mismatch', score: 0.9 }] }] };
   assert.equal(bestResults(better, ownerOf).get('fn_00001').unit, owner);
+});
+
+test('with a known linked unit only its copy counts', () => {
+  const check = { units: [
+    { file: 'b.cpp', compiled: true, functions: [{ id: 'fn_1', symbol: '?f@@YAXXZ', status: 'exact', score: 1 }] },
+    { file: 'a.cpp', compiled: true, functions: [{ id: 'fn_1', symbol: '?f@@YAXXZ', status: 'mismatch', score: 0.5 }] },
+  ] };
+  const linkedTo = (unit) => (id, decorated) => (decorated === '?f@@YAXXZ' ? unit : null);
+  const owned = bestResults(check, null, linkedTo('a.cpp')).get('fn_1');
+  assert.deepEqual([owned.unit, owned.f.status, owned.linked], ['a.cpp', 'mismatch', true], 'an exact non-owner copy does not make it exact');
+  assert.equal(bestResults(check, null, linkedTo('c.cpp')).has('fn_1'), false, 'owner not compiled: no result');
+  assert.equal(bestResults(check, null, linkedTo(null)).get('fn_1').unit, 'b.cpp', 'unknown owner: best copy');
+});
+
+test('linked owner is the first defining unit in compile.json order', () => {
+  const rows = [];
+  const store = {
+    all: (sql, d) => (sql.startsWith('SELECT unit FROM unit_defs') ? rows.filter((r) => r.decorated === d) : []),
+  };
+  const project = { compile: { units: { 'z.cpp': {}, 'm.cpp': {}, 'a.cpp': {} } } };
+  rows.push({ unit: 'a.cpp', decorated: '?f' }, { unit: 'm.cpp', decorated: '?f' });
+  assert.equal(linkedOwners(store, project)('?f'), 'm.cpp');
+  assert.equal(linkedOwners(store, project)('?g'), null, 'defined nowhere: unknown');
+  // What a check compiled replaces the stored definitions of that unit.
+  const check = { units: [{ file: 'm.cpp', compiled: true, defined: [] }, { file: 'z.cpp', compiled: true, defined: ['?g'] }] };
+  assert.equal(linkedOwners(store, project, check)('?f'), 'a.cpp');
+  assert.equal(linkedOwners(store, project, check)('?g'), 'z.cpp');
+});
+
+test('td check marks the rows of a non-linked unit as copies', () => {
+  const summary = { units: [
+    { file: 'a.cpp', functions: [{ id: 'fn_1', status: 'exact', score: 1 }, { id: 'fn_2', status: 'mismatch', score: 0.4 }] },
+    { file: 'b.cpp', functions: [{ id: 'fn_1', status: 'mismatch', score: 0.7 }] },
+  ] };
+  const symbols = new Map([['fn_1', { linked_unit: 'b.cpp' }], ['fn_2', { linked_unit: null }]]);
+  markCopies(summary, symbols);
+  assert.deepEqual(summary.units[0].functions[0], { id: 'fn_1', status: 'copy', score: 1, measured: 'exact', linkedUnit: 'b.cpp' });
+  assert.equal(summary.units[0].functions[1].status, 'mismatch', 'unknown linked unit: as measured');
+  assert.equal(summary.units[1].functions[0].status, 'mismatch', 'the linked copy is measured');
 });
 
 test('a record at the owner unit is kept unless the owner was compiled or a copy is strictly better', () => {

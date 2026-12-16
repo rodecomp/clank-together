@@ -24,6 +24,7 @@ import { inferUnits } from './grouping.js';
 import { LIVE_STATES, retireSentBack } from './batches.js';
 import { Router, HttpError, readJson, sendJson, RateLimiter } from './http.js';
 import { Regions } from './regions.js';
+import { linkedUnits } from './linked.js';
 import { Credits, SLOT_TABLE } from './credits.js';
 import { Live } from './live.js';
 import { Quality, LIMITS } from './quality.js';
@@ -258,12 +259,16 @@ export function createApp(ctx) {
   router.on('GET', '/api/symbols', ({ req, res, query }) => {
     const v = query.get('version') ? store.get('SELECT * FROM versions WHERE id = ?', query.get('version')) : store.currentVersion();
     if (!v) throw new HttpError(404, 'unknown version');
-    // A correction revision invalidates cached snapshots in every web process and version.
+    // A correction revision, new unit definitions or a changed build list (link order) invalidate
+    // cached snapshots in every web process and version.
+    const revision = `${store.getMeta('symbolCorrectionsRevision')}:${store.getMeta('unitDefsRevision')}:${Object.keys(ctx.project.compile?.units ?? {}).length}`;
     const { body, etag } = cached(`symbols:${v.id}`, 60_000, () => {
-      const rows = [...store.symbolMap(v.id).values()].map((s) => [s.id, s.kind, s.addr, s.size, s.name, s.decorated, s.library ? 1 : 0, s.unit, s.interior_owner_id]);
-      const json = JSON.stringify({ version: v.id, columns: ['id', 'kind', 'addr', 'size', 'name', 'decorated', 'library', 'unit', 'interior_owner_id'], symbols: rows });
+      // linked_unit: the unit whose copy the linker keeps (linked.js), null while unknown.
+      const linked = linkedUnits(store, ctx.project);
+      const rows = [...store.symbolMap(v.id).values()].map((s) => [s.id, s.kind, s.addr, s.size, s.name, s.decorated, s.library ? 1 : 0, s.unit, s.interior_owner_id, linked.get(s.id) ?? null]);
+      const json = JSON.stringify({ version: v.id, columns: ['id', 'kind', 'addr', 'size', 'name', 'decorated', 'library', 'unit', 'interior_owner_id', 'linked_unit'], symbols: rows });
       return { body: json, etag: `"${crypto.createHash('sha1').update(json).digest('hex')}"` };
-    }, store.getMeta('symbolCorrectionsRevision'));
+    }, revision);
     const headers = { etag, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' };
     if (req.headers['if-none-match'] === etag) {
       res.writeHead(304, headers);

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CoffObject } from './coff.js';
 import { parseListing, normalizePath } from './listing.js';
-import { compareObject } from './compare.js';
+import { compareObject, STATUS } from './compare.js';
 import { foldedErrors } from './folded.js';
 import { lintAnnotations, hex } from './annotations.js';
 import { lintPreprocessed } from './lint.js';
@@ -202,6 +202,21 @@ export function functionResults(check) {
 
 export function jobDirFor(base, name) {
   return path.join(base, name.replace(/[^A-Za-z0-9_-]/g, '_'));
+}
+
+/**
+ * Marks the rows of a check summary whose unit is not the one the linker keeps the function from
+ * (`linked_unit` of the symbol snapshot): status `copy`, the measured status and score kept as
+ * information only. Unknown linked unit: the row stays as measured.
+ */
+export function markCopies(summary, symbols) {
+  for (const u of summary.units ?? []) {
+    for (const f of u.functions ?? []) {
+      const linked = symbols?.get(f.id)?.linked_unit;
+      if (linked && linked !== u.file && f.status !== STATUS.COPY) Object.assign(f, { status: STATUS.COPY, measured: f.status, linkedUnit: linked });
+    }
+  }
+  return summary;
 }
 
 /** `files`: the files the user asked about; annotation problems elsewhere in the repo are not theirs. */

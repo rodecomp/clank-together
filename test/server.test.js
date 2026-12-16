@@ -16,6 +16,7 @@ import { reviewerStats } from '../src/server/reviewers.js';
 import { inferUnits, groupFor } from '../src/server/grouping.js';
 import { Live } from '../src/server/live.js';
 import { unitSettings } from '../src/shared/project.js';
+import { storeUnitDefs, dropUnitDefs } from '../src/server/linked.js';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 let dataDir, ctx, server, base;
@@ -529,6 +530,82 @@ test('a function compiled in several units counts with its best copy', () => {
   // A later check that only compiled tpl_b does not lower the status measured in tpl_a.
   ctx.merger.applyCheckToDatabase({ units: [unit('src/tpl_b.cpp', fn(STATUS.UNRESOLVED, 1))] }, rec, ctx.repo.head(), null);
   assert.equal(ctx.store.get('SELECT status FROM func_status WHERE symbol_id = ?', id).status, STATUS.EXACT);
+});
+
+// The linker keeps the copy of the first unit in compile.json order that defines the function.
+test('a function defined in several units counts with the copy the linker keeps', async () => {
+  const v = ctx.store.currentVersion();
+  const decorated = '?lk@@YAHXZ';
+  const id = ctx.store.ensureSymbol({ kind: 'function', versionId: v.id, addr: 0x401b00, size: 8, unit: 'src/lk_c.cpp' }).symbol.id;
+  ctx.store.run('UPDATE symbols SET decorated = ? WHERE id = ?', decorated, id);
+  const inl = '#include "lk.h"\n';
+  ctx.repo.commitFiles({ 'src/lk.h': `// FUNCTION: ${id}\ninline int lk() { return 1; }\n`, 'src/lk_a.cpp': inl, 'src/lk_b.cpp': inl, 'src/lk_c.cpp': inl }, 'linked fixture', 'test <test@example.invalid>');
+  const saved = ctx.project.compile;
+  // Link order: lk_b before lk_a before lk_c (not alphabetical).
+  ctx.project.compile = { ...saved, units: { 'src/lk_b.cpp': {}, 'src/lk_a.cpp': {}, 'src/lk_c.cpp': {} } };
+  try {
+    const fn = (status, score) => ({ id, symbol: decorated, status, score, relocations: [], size: { ours: 8, original: 8 } });
+    const unit = (file, f, defines = true) => ({ file, compiled: true, includes: [], bindings: {}, functions: [f], defined: defines ? [decorated, '?other@@YAXXZ'] : ['?other@@YAXXZ'] });
+    const rec = { conflicts: [], unknown: [], learned: [], learnedAddresses: [] };
+    const record = () => ({ ...ctx.store.get('SELECT file, status FROM func_status WHERE symbol_id = ?', id) });
+    const linkedUnit = () => ctx.store.get('SELECT unit FROM symbols WHERE id = ?', id).unit;
+    // lk_b is first in order: its mismatch is recorded although lk_a and lk_c have exact copies.
+    ctx.merger.applyCheckToDatabase({ units: [unit('src/lk_a.cpp', fn(STATUS.EXACT, 1)), unit('src/lk_b.cpp', fn(STATUS.MISMATCH, 0.6)), unit('src/lk_c.cpp', fn(STATUS.EXACT, 1))] }, rec, ctx.repo.head(), null);
+    assert.deepEqual(record(), { file: 'src/lk_b.cpp', status: STATUS.MISMATCH }, 'the owner copy counts, not the best one');
+    assert.equal(linkedUnit(), 'src/lk_b.cpp', 'symbols.unit follows the linked unit');
+    assert.deepEqual(new Set(ctx.store.all('SELECT unit FROM unit_defs WHERE decorated = ?', decorated).map((r) => r.unit)), new Set(['src/lk_a.cpp', 'src/lk_b.cpp', 'src/lk_c.cpp']));
+    // A check that did not compile the owner keeps its record, even with an exact copy elsewhere.
+    ctx.merger.applyCheckToDatabase({ units: [unit('src/lk_a.cpp', fn(STATUS.EXACT, 1))] }, rec, ctx.repo.head(), null);
+    assert.deepEqual(record(), { file: 'src/lk_b.cpp', status: STATUS.MISMATCH }, 'owner not compiled: record kept');
+    assert.equal(linkedUnit(), 'src/lk_b.cpp');
+    // The regression check follows the same rule: the owner copy losing its match is one.
+    ctx.store.run(`UPDATE func_status SET status = 'exact', score = 1 WHERE symbol_id = ?`, id);
+    const lost = ctx.verifier.regressions({ units: [unit('src/lk_b.cpp', fn(STATUS.MISMATCH, 0.5)), unit('src/lk_a.cpp', fn(STATUS.EXACT, 1))] }).map((r) => r.id);
+    assert.ok(lost.includes(id), 'an exact non-owner copy does not hide the owner regression');
+    assert.deepEqual(ctx.verifier.regressions({ units: [unit('src/lk_a.cpp', fn(STATUS.MISMATCH, 0.5))] }).filter((r) => r.id === id), [], 'a non-owner copy changing is no regression');
+    // lk_b no longer defines it (inlined everywhere): lk_a, next in order, becomes the owner.
+    ctx.merger.applyCheckToDatabase({ units: [unit('src/lk_b.cpp', fn(STATUS.MISSING, 0), false), unit('src/lk_a.cpp', fn(STATUS.EXACT, 1)), unit('src/lk_c.cpp', fn(STATUS.MISMATCH, 0.2))] }, rec, ctx.repo.head(), null);
+    assert.deepEqual(record(), { file: 'src/lk_a.cpp', status: STATUS.EXACT });
+    assert.equal(linkedUnit(), 'src/lk_a.cpp');
+  } finally {
+    ctx.project.compile = saved;
+  }
+});
+
+test('a function no unit is known to define keeps the best-copy rule', () => {
+  const v = ctx.store.currentVersion();
+  const id = ctx.store.ensureSymbol({ kind: 'function', versionId: v.id, addr: 0x401b40, size: 8, unit: 'src/uk_a.cpp' }).symbol.id;
+  ctx.repo.commitFiles({ 'src/uk.h': `// FUNCTION: ${id}\ninline int uk() { return 1; }\n`, 'src/uk_a.cpp': '#include "uk.h"\n', 'src/uk_b.cpp': '#include "uk.h"\n' }, 'unknown owner fixture', 'test <test@example.invalid>');
+  const saved = ctx.project.compile;
+  ctx.project.compile = { ...saved, units: { 'src/uk_b.cpp': {}, 'src/uk_a.cpp': {} } };
+  try {
+    const fn = (status, score) => ({ id, symbol: '?uk@@YAHXZ', status, score, relocations: [], size: { ours: 8, original: 8 } });
+    const unit = (file, f) => ({ file, compiled: true, includes: [], bindings: {}, functions: [f], defined: [] });
+    ctx.merger.applyCheckToDatabase({ units: [unit('src/uk_b.cpp', fn(STATUS.MISMATCH, 0.3)), unit('src/uk_a.cpp', fn(STATUS.EXACT, 1))] }, { conflicts: [], unknown: [], learned: [], learnedAddresses: [] }, ctx.repo.head(), null);
+    assert.equal(ctx.store.get('SELECT status FROM func_status WHERE symbol_id = ?', id).status, STATUS.EXACT);
+  } finally {
+    ctx.project.compile = saved;
+  }
+});
+
+test('/api/symbols carries the linked unit of each function', async () => {
+  const v = ctx.store.currentVersion();
+  const decorated = '?snap@@YAHXZ';
+  const id = ctx.store.ensureSymbol({ kind: 'function', versionId: v.id, addr: 0x401b80, size: 8 }).symbol.id;
+  ctx.store.run('UPDATE symbols SET decorated = ? WHERE id = ?', decorated, id);
+  const saved = ctx.project.compile;
+  ctx.project.compile = { ...saved, units: { 'src/sn_z.cpp': {}, 'src/sn_a.cpp': {} } };
+  try {
+    storeUnitDefs(ctx.store, { units: [{ file: 'src/sn_a.cpp', compiled: true, defined: [decorated] }, { file: 'src/sn_z.cpp', compiled: true, defined: [decorated] }] });
+    const snap = await (await fetch(`${base}/api/symbols`)).json();
+    const row = snap.symbols.find((r) => r[0] === id);
+    assert.equal(row[snap.columns.indexOf('linked_unit')], 'src/sn_z.cpp');
+    dropUnitDefs(ctx.store, ['src/sn_z.cpp']);
+    const again = await (await fetch(`${base}/api/symbols`)).json();
+    assert.equal(again.symbols.find((r) => r[0] === id)[again.columns.indexOf('linked_unit')], 'src/sn_a.cpp', 'a deleted unit defines nothing: the cached snapshot is rebuilt');
+  } finally {
+    ctx.project.compile = saved;
+  }
 });
 
 test('a function moved to another unit follows its annotation on merge', () => {

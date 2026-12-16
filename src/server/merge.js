@@ -8,6 +8,7 @@ import { reconcile } from '../shared/reconcile.js';
 import { returnBatch, batchAttempts, settleBatch, retireSentBack, finishMatched, LIVE_STATES, holdFor } from './batches.js';
 import { withoutFunctions, functionRegions } from './split.js';
 import { addUnitsToCompileCommands, isUnit } from '../shared/project.js';
+import { linkedLookup, storeUnitDefs } from './linked.js';
 import { RANK, bestResults, keepsOwnerRecord, ownerLookup, BIG_BATCH, BUILD_READY, BuildRetryError, deferBuild, clearBuildRetry, boundAddresses, virtualizedSummary } from './verify.js';
 
 // Small merges may compile together. Broad-header merges drain both lanes before starting,
@@ -706,12 +707,16 @@ export class Merger {
     const addressOf = boundAddresses(check, this.store.symbolMap(v.id));
     const hardConflicts = hardReferenceConflicts(rec);
     const ownerOf = ownerLookup(this.store);
-    for (const [id, { f, unit }] of bestResults(check, ownerOf)) {
-      // A status measured in a unit this check did not compile is not lowered from a partial view.
-      const old = this.store.get('SELECT status, score, file FROM func_status WHERE symbol_id = ?', id);
+    // The copy the linker keeps (first defining unit in link order) is the function's status; the
+    // definitions this check compiled replace what main recorded for those units.
+    const linkedOf = linkedLookup(this.store, this.project, check);
+    storeUnitDefs(this.store, check);
+    for (const [id, { f, unit, linked }] of bestResults(check, ownerOf, linkedOf)) {
+      // Without a known linked copy: a status measured in a unit this check did not compile is not
+      // lowered from a partial view, nor moved off its owner unit by an equal copy from another unit.
+      const old = linked ? null : this.store.get('SELECT status, score, file FROM func_status WHERE symbol_id = ?', id);
       if (old && !compiledUnits.has(old.file) && RANK[old.status] > RANK[f.status]) continue;
-      // Nor moved off its owner unit by an equal copy from another unit.
-      if (keepsOwnerRecord(old, f, ownerOf(id), compiledUnits)) continue;
+      if (!linked && keepsOwnerRecord(old, f, ownerOf(id), compiledUnits)) continue;
       recordFunctionStatus(this.store, f, unit, { commit, version: comparisonVersion ?? v.id, effectiveHash: resolvedEffectiveHash(f, addressOf), hardConflicts, confirmed: confirmedIds.has(id) });
       // An imported sub_<address> is a placeholder, not a curated symbol name.
       if (f.demangled) this.store.run(`UPDATE symbols SET name = ? WHERE id = ?
@@ -719,14 +724,20 @@ export class Merger {
       // A function annotated in the unit itself belongs to it, also after a move to another file.
       // One defined in a header keeps the unit it has while that unit can still compile it; a unit
       // that main deleted or that no longer includes the header gives way to this check's unit.
+      // The linked unit is where the function lives in the program.
       const current = this.store.get('SELECT unit FROM symbols WHERE id = ?', f.id)?.unit ?? null;
-      if (current !== unit && (!current || f.file === unit || (f.file && !isUnit(f.file) && this.headerUnitIsStale(current, f.file, commit)))) {
+      if (current !== unit && (linked || !current || f.file === unit || (f.file && !isUnit(f.file) && this.headerUnitIsStale(current, f.file, commit)))) {
         this.store.run('UPDATE symbols SET unit = ? WHERE id = ?', unit, f.id);
       }
       if (f.status === STATUS.EXACT || f.status === STATUS.UNRESOLVED) {
         this.learnFunctionSize(f, v.id, pe);
         finishMatched(this.store, f.id, `${f.id} matches on main as of ${commit.slice(0, 10)}; this attempt is no longer needed`);
       }
+    }
+    // A function whose linked copy this check did not compile still lives in that unit.
+    for (const id of new Set(check.units.flatMap((u) => u.functions.map((f) => f.id)))) {
+      const owner = linkedOf(id, null);
+      if (owner) this.store.run('UPDATE symbols SET unit = ? WHERE id = ? AND unit IS NOT ?', owner, id, owner);
     }
     this.clearRemovedStatuses(check, commit, userId);
     for (const l of rec.learned) this.store.run('UPDATE symbols SET decorated = ? WHERE id = ? AND decorated IS NULL', l.decorated, l.id);

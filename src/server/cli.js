@@ -17,6 +17,7 @@ import { GHIDRA_RELEASE } from '../shared/ghidra.js';
 import { deleteOrphanHeader } from './orphan-header.js';
 import { misflaggedLibrary, clearLibrary } from './library.js';
 import { inferUnits } from './grouping.js';
+import { dropUnitDefs } from './linked.js';
 
 const TEMPLATE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'template');
 
@@ -437,6 +438,9 @@ async function main() {
       if (ctx.repo.head() !== cacheSnapshot.head || ctx.verifier.inputsChanged(check, cacheSnapshot, {})) {
         throw new Error('main or target inputs changed while rebuilding; run `td-server rebuild` again');
       }
+      // A full build lists every unit of main: definitions of units no longer built go first.
+      const built = new Set(check.units.map((u) => u.file));
+      dropUnitDefs(ctx.store, ctx.store.all('SELECT DISTINCT unit FROM unit_defs').map((r) => r.unit).filter((u) => !built.has(u)));
       ctx.merger.applyCheckToDatabase(check, rec, cacheSnapshot.head, null, { comparisonVersion: cacheSnapshot.version });
     });
     await ctx.merger.remeasureUnresolved(check, 'rebuild');
