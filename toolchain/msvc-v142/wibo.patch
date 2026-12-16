@@ -1,0 +1,2886 @@
+diff --git a/dll/advapi32/winbase.cpp b/dll/advapi32/winbase.cpp
+index 31d3d81..b6257fb 100644
+--- a/dll/advapi32/winbase.cpp
++++ b/dll/advapi32/winbase.cpp
+@@ -183,4 +183,31 @@ BOOL WINAPI GetUserNameW(LPWSTR lpBuffer, LPDWORD pcbBuffer) {
+ 	return TRUE;
+ }
+ 
++ULONG WINAPI EventRegister(const GUID *ProviderId, void *EnableCallback, void *CallbackContext, PREGHANDLE RegHandle) {
++	DEBUG_LOG("EventRegister(%p, %p, %p, %p)\n", ProviderId, EnableCallback, CallbackContext, RegHandle);
++	(void)ProviderId;
++	(void)EnableCallback;
++	(void)CallbackContext;
++	if (RegHandle) {
++		*RegHandle = 0;
++	}
++	return ERROR_SUCCESS;
++}
++
++ULONG WINAPI EventUnregister(REGHANDLE RegHandle) {
++	DEBUG_LOG("EventUnregister(%llu)\n", RegHandle);
++	(void)RegHandle;
++	return ERROR_SUCCESS;
++}
++
++ULONG WINAPI EventWrite(REGHANDLE RegHandle, const EVENT_DESCRIPTOR *EventDescriptor, ULONG UserDataCount,
++						EVENT_DATA_DESCRIPTOR *UserData) {
++	DEBUG_LOG("EventWrite(%llu, %p, %u, %p)\n", RegHandle, EventDescriptor, UserDataCount, UserData);
++	(void)RegHandle;
++	(void)EventDescriptor;
++	(void)UserDataCount;
++	(void)UserData;
++	return ERROR_SUCCESS;
++}
++
+ } // namespace advapi32
+diff --git a/dll/advapi32/winbase.h b/dll/advapi32/winbase.h
+index c4a6a00..aef014f 100644
+--- a/dll/advapi32/winbase.h
++++ b/dll/advapi32/winbase.h
+@@ -15,8 +15,18 @@ enum SID_NAME_USE : DWORD {
+ 	SidTypeLabel
+ };
+ 
++using REGHANDLE = ULONGLONG;
++using PREGHANDLE = REGHANDLE *;
++
++struct EVENT_DESCRIPTOR;
++struct EVENT_DATA_DESCRIPTOR;
++
+ namespace advapi32 {
+ 
++ULONG WINAPI EventRegister(const GUID *ProviderId, void *EnableCallback, void *CallbackContext, PREGHANDLE RegHandle);
++ULONG WINAPI EventUnregister(REGHANDLE RegHandle);
++ULONG WINAPI EventWrite(REGHANDLE RegHandle, const EVENT_DESCRIPTOR *EventDescriptor, ULONG UserDataCount,
++						EVENT_DATA_DESCRIPTOR *UserData);
+ BOOL WINAPI LookupAccountSidW(LPCWSTR lpSystemName, PSID Sid, LPWSTR Name, LPDWORD cchName, LPWSTR ReferencedDomainName,
+ 							  LPDWORD cchReferencedDomainName, SID_NAME_USE *peUse);
+ BOOL WINAPI LookupPrivilegeValueA(LPCSTR lpSystemName, LPCSTR lpName, PLUID lpLuid);
+diff --git a/dll/kernel32/debugapi.cpp b/dll/kernel32/debugapi.cpp
+index 5141e36..9894f73 100644
+--- a/dll/kernel32/debugapi.cpp
++++ b/dll/kernel32/debugapi.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "common.h"
+ #include "context.h"
++#include "strutil.h"
+ 
+ namespace kernel32 {
+ 
+@@ -16,4 +17,10 @@ void WINAPI OutputDebugStringA(LPCSTR lpOutputString) {
+ 	DEBUG_LOG("OutputDebugStringA(%s)\n", lpOutputString ? lpOutputString : "(null)");
+ }
+ 
++void WINAPI OutputDebugStringW(LPCWSTR lpOutputString) {
++	HOST_CONTEXT_GUARD();
++	std::string text = lpOutputString ? wideStringToString(lpOutputString) : "(null)";
++	DEBUG_LOG("OutputDebugStringW(%s)\n", text.c_str());
++}
++
+ } // namespace kernel32
+diff --git a/dll/kernel32/debugapi.h b/dll/kernel32/debugapi.h
+index 79dafc4..189072c 100644
+--- a/dll/kernel32/debugapi.h
++++ b/dll/kernel32/debugapi.h
+@@ -6,5 +6,6 @@ namespace kernel32 {
+ 
+ BOOL WINAPI IsDebuggerPresent();
+ void WINAPI OutputDebugStringA(LPCSTR lpOutputString);
++void WINAPI OutputDebugStringW(LPCWSTR lpOutputString);
+ 
+ } // namespace kernel32
+diff --git a/dll/kernel32/errhandlingapi.cpp b/dll/kernel32/errhandlingapi.cpp
+index 80c2899..6288cee 100644
+--- a/dll/kernel32/errhandlingapi.cpp
++++ b/dll/kernel32/errhandlingapi.cpp
+@@ -1,15 +1,78 @@
+ #include "errhandlingapi.h"
+ 
++#include "kernel32.h"
+ #include "common.h"
+ #include "context.h"
+ #include "errors.h"
++#include "heap.h"
+ #include "internal.h"
+ 
++#include <algorithm>
++#include <cstring>
++
+ namespace {
+ 
+ LPTOP_LEVEL_EXCEPTION_FILTER g_topLevelExceptionFilter = nullptr;
+ UINT g_processErrorMode = 0;
+ 
++#ifdef __x86_64__
++constexpr DWORD EXCEPTION_NONCONTINUABLE = 0x1;
++constexpr DWORD EXCEPTION_UNWINDING = 0x2;
++constexpr DWORD EXCEPTION_EXIT_UNWIND = 0x4;
++constexpr DWORD EXCEPTION_NESTED_CALL = 0x10;
++constexpr DWORD CONTEXT_I386 = 0x00010000;
++constexpr DWORD CONTEXT_CONTROL = CONTEXT_I386 | 0x1;
++constexpr DWORD CONTEXT_INTEGER = CONTEXT_I386 | 0x2;
++constexpr DWORD CONTEXT_SEGMENTS = CONTEXT_I386 | 0x4;
++constexpr DWORD CONTEXT_FULL = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS;
++constexpr GUEST_PTR EXCEPTION_CHAIN_END = 0xFFFFFFFFu;
++constexpr GUEST_PTR SEH_STATUS_UNWIND = 0xC0000027u;
++constexpr std::size_t SCRATCH_SIZE = 0x400;
++
++void ensureExceptionScratch(TEB *teb) {
++	if (teb->ExceptionScratch) {
++		return;
++	}
++	void *raw = wibo::heap::guestMalloc(SCRATCH_SIZE, true);
++	if (!raw) {
++		kernel32::exitInternal(0);
++	}
++	teb->ExceptionScratch = toGuestPtr(raw);
++}
++
++uint8_t *exceptionScratchBase(TEB *teb) {
++	ensureExceptionScratch(teb);
++	return static_cast<uint8_t *>(fromGuestPtr<void>(teb->ExceptionScratch));
++}
++
++void captureGuestContext(TEB *teb, CONTEXT *ctx, DWORD argumentBytes) {
++	std::memset(ctx, 0, sizeof(*ctx));
++	ctx->ContextFlags = CONTEXT_FULL;
++	auto saved = reinterpret_cast<uintptr_t>(teb->CurrentStackPointer);
++	auto *stack = reinterpret_cast<uint32_t *>(saved);
++	ctx->Ebx = stack[0];
++	ctx->Edi = stack[1];
++	ctx->Esi = stack[2];
++	ctx->Ebp = stack[3];
++	ctx->Eip = stack[4];
++	ctx->Esp = static_cast<DWORD>(saved + 16 + 4 + argumentBytes);
++	ctx->SegCs = teb->CodeSelector;
++	ctx->SegDs = teb->DataSelector;
++	ctx->SegEs = teb->DataSelector;
++	ctx->SegSs = teb->DataSelector;
++	ctx->SegFs = teb->CurrentFsSelector;
++	ctx->SegGs = teb->CurrentGsSelector;
++	ctx->EFlags = 0x202;
++}
++
++LONG invokeExceptionHandler(GUEST_PTR handler, GUEST_PTR record, GUEST_PTR frame, GUEST_PTR context,
++							GUEST_PTR dispatcher) {
++	auto fn = reinterpret_cast<PEXCEPTION_ROUTINE>(static_cast<uintptr_t>(handler));
++	return call_PEXCEPTION_ROUTINE(fn, record, frame, context, dispatcher);
++}
++
++#endif
++
+ } // namespace
+ 
+ namespace kernel32 {
+@@ -37,10 +100,146 @@ void WINAPI RaiseException(DWORD dwExceptionCode, DWORD dwExceptionFlags, DWORD
+ 	HOST_CONTEXT_GUARD();
+ 	DEBUG_LOG("RaiseException(0x%x, 0x%x, %u, %p)\n", dwExceptionCode, dwExceptionFlags, nNumberOfArguments,
+ 			  lpArguments);
++#ifdef __x86_64__
++	TEB *teb = currentThreadTeb;
++	if (!teb) {
++		exitInternal(dwExceptionCode);
++	}
++	uint8_t *base = exceptionScratchBase(teb);
++	auto *ctx = reinterpret_cast<CONTEXT *>(base + EXC_SCRATCH_CONTEXT);
++	auto *rec = reinterpret_cast<EXCEPTION_RECORD *>(base + EXC_SCRATCH_RECORD);
++	auto *dispatch = reinterpret_cast<GUEST_PTR *>(base + EXC_SCRATCH_DISPATCH);
++	captureGuestContext(teb, ctx, 4 * sizeof(ULONG_PTR));
++	std::memset(rec, 0, sizeof(*rec));
++	rec->ExceptionCode = dwExceptionCode;
++	rec->ExceptionFlags = dwExceptionFlags;
++	rec->ExceptionRecord = GUEST_NULL;
++	rec->ExceptionAddress = ctx->Eip;
++	rec->NumberParameters = std::min<DWORD>(nNumberOfArguments, EXCEPTION_MAXIMUM_PARAMETERS);
++	if (lpArguments) {
++		for (DWORD i = 0; i < rec->NumberParameters; ++i) {
++			rec->ExceptionInformation[i] = lpArguments[i];
++		}
++	}
++	GUEST_PTR recGuest = toGuestPtr(rec);
++	GUEST_PTR ctxGuest = toGuestPtr(ctx);
++	GUEST_PTR dispatchGuest = toGuestPtr(dispatch);
++	GUEST_PTR frame = teb->Tib.ExceptionList;
++	GUEST_PTR nestedFrame = GUEST_NULL;
++	while (frame != EXCEPTION_CHAIN_END && frame != GUEST_NULL) {
++		auto *frameMem = reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(frame));
++		GUEST_PTR handler = frameMem[1];
++		*dispatch = GUEST_NULL;
++		DEBUG_LOG("RaiseException: handler=%p frame=%p\n", reinterpret_cast<void *>(static_cast<uintptr_t>(handler)),
++				  reinterpret_cast<void *>(static_cast<uintptr_t>(frame)));
++		LONG disposition = invokeExceptionHandler(handler, recGuest, frame, ctxGuest, dispatchGuest);
++		DEBUG_LOG("RaiseException: handler returned %d\n", disposition);
++		if (disposition == ExceptionContinueExecution) {
++			DEBUG_LOG("RaiseException: EXCEPTION_CONTINUE_EXECUTION requested but context resume not implemented\n");
++			exitInternal(dwExceptionCode);
++		}
++		if (disposition == ExceptionNestedException) {
++			GUEST_PTR nested = *dispatch;
++			if (nested && nested > nestedFrame) {
++				nestedFrame = nested;
++			}
++			rec->ExceptionFlags |= EXCEPTION_NESTED_CALL;
++		} else if (disposition == ExceptionCollidedUnwind) {
++			GUEST_PTR collision = *dispatch;
++			if (collision) {
++				auto *collisionMem = reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(collision));
++				frame = collisionMem[0];
++				teb->Tib.ExceptionList = frame;
++				continue;
++			}
++		} else if (disposition != ExceptionContinueSearch) {
++			DEBUG_LOG("RaiseException: invalid handler disposition %d\n", disposition);
++			exitInternal(dwExceptionCode);
++		}
++		auto *frameMemAfter = reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(frame));
++		frame = frameMemAfter[0];
++		teb->Tib.ExceptionList = frame;
++	}
++	(void)nestedFrame;
++	DEBUG_LOG("RaiseException: unhandled exception 0x%x\n", dwExceptionCode);
++	exitInternal(dwExceptionCode);
++#else
+ 	(void)dwExceptionFlags;
+ 	(void)nNumberOfArguments;
+ 	(void)lpArguments;
+ 	exitInternal(dwExceptionCode);
++#endif
++}
++
++GUEST_PTR sehUnwind(GUEST_PTR targetFrame, GUEST_PTR targetIp, PEXCEPTION_RECORD exceptionRecord,
++					GUEST_PTR returnValue) {
++	HOST_CONTEXT_GUARD();
++#ifdef __x86_64__
++	TEB *teb = currentThreadTeb;
++	if (!teb) {
++		kernel32::exitInternal(0);
++	}
++	uint8_t *base = static_cast<uint8_t *>(wibo::heap::guestMalloc(SCRATCH_SIZE, true));
++	if (!base) {
++		kernel32::exitInternal(0);
++	}
++	auto *ctx = reinterpret_cast<CONTEXT *>(base + EXC_SCRATCH_CONTEXT);
++	auto *dispatch = reinterpret_cast<GUEST_PTR *>(base + EXC_SCRATCH_DISPATCH);
++	captureGuestContext(teb, ctx, 4 * sizeof(ULONG_PTR));
++	ctx->Eax = returnValue;
++	if (targetIp) {
++		ctx->Eip = targetIp;
++	}
++	GUEST_PTR recGuest = exceptionRecord;
++	if (!recGuest) {
++		auto *rec = reinterpret_cast<EXCEPTION_RECORD *>(base + EXC_SCRATCH_RECORD);
++		std::memset(rec, 0, sizeof(*rec));
++		rec->ExceptionCode = SEH_STATUS_UNWIND;
++		rec->ExceptionFlags = 0;
++		rec->ExceptionRecord = GUEST_NULL;
++		rec->ExceptionAddress = ctx->Eip;
++		rec->NumberParameters = 0;
++		recGuest = toGuestPtr(rec);
++	}
++	auto *rec = reinterpret_cast<EXCEPTION_RECORD *>(static_cast<uintptr_t>(recGuest));
++	rec->ExceptionFlags |= EXCEPTION_UNWINDING | (targetFrame ? 0 : EXCEPTION_EXIT_UNWIND);
++	GUEST_PTR ctxGuest = toGuestPtr(ctx);
++	GUEST_PTR dispatchGuest = toGuestPtr(dispatch);
++	GUEST_PTR frame = teb->Tib.ExceptionList;
++	while (frame != EXCEPTION_CHAIN_END && frame != GUEST_NULL) {
++		if (frame == targetFrame) {
++			break;
++		}
++		auto *frameMem = reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(frame));
++		GUEST_PTR handler = frameMem[1];
++		*dispatch = GUEST_NULL;
++		LONG disposition = invokeExceptionHandler(handler, recGuest, frame, ctxGuest, dispatchGuest);
++		if (disposition == ExceptionCollidedUnwind) {
++			GUEST_PTR collision = *dispatch;
++			if (collision) {
++				auto *collisionMem = reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(collision));
++				frame = collisionMem[0];
++				teb->Tib.ExceptionList = frame;
++				continue;
++			}
++		} else if (disposition != ExceptionContinueSearch) {
++			DEBUG_LOG("sehUnwind: invalid handler disposition %d\n", disposition);
++			wibo::heap::guestFree(base);
++			kernel32::exitInternal(0);
++		}
++		auto *frameMemAfter = reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(frame));
++		frame = frameMemAfter[0];
++		teb->Tib.ExceptionList = frame;
++	}
++	wibo::heap::guestFree(base);
++	return returnValue;
++#else
++	(void)targetFrame;
++	(void)targetIp;
++	(void)exceptionRecord;
++	(void)returnValue;
++	return returnValue;
++#endif
+ }
+ 
+ PVOID WINAPI AddVectoredExceptionHandler(ULONG First, PVECTORED_EXCEPTION_HANDLER Handler) {
+diff --git a/dll/kernel32/errhandlingapi.h b/dll/kernel32/errhandlingapi.h
+index 1578951..11791ac 100644
+--- a/dll/kernel32/errhandlingapi.h
++++ b/dll/kernel32/errhandlingapi.h
+@@ -16,6 +16,60 @@ struct EXCEPTION_RECORD {
+ using PEXCEPTION_RECORD = GUEST_PTR;
+ using PCONTEXT = GUEST_PTR;
+ 
++enum EXCEPTION_DISPOSITION {
++	ExceptionContinueExecution = 0,
++	ExceptionContinueSearch = 1,
++	ExceptionNestedException = 2,
++	ExceptionCollidedUnwind = 3,
++};
++
++struct FLOATING_SAVE_AREA {
++	DWORD ControlWord;
++	DWORD StatusWord;
++	DWORD TagWord;
++	DWORD ErrorOffset;
++	DWORD ErrorSelector;
++	DWORD DataOffset;
++	DWORD DataSelector;
++	BYTE RegisterArea[80];
++	DWORD Spare0;
++};
++
++struct CONTEXT {
++	DWORD ContextFlags;
++	DWORD Dr0;
++	DWORD Dr1;
++	DWORD Dr2;
++	DWORD Dr3;
++	DWORD Dr6;
++	DWORD Dr7;
++	FLOATING_SAVE_AREA FloatSave;
++	DWORD SegGs;
++	DWORD SegFs;
++	DWORD SegEs;
++	DWORD SegDs;
++	DWORD Edi;
++	DWORD Esi;
++	DWORD Ebx;
++	DWORD Edx;
++	DWORD Ecx;
++	DWORD Eax;
++	DWORD Ebp;
++	DWORD Eip;
++	DWORD SegCs;
++	DWORD EFlags;
++	DWORD Esp;
++	DWORD SegSs;
++	BYTE ExtendedRegisters[512];
++};
++
++static_assert(offsetof(CONTEXT, SegGs) == 0x8c);
++static_assert(offsetof(CONTEXT, Edi) == 0x9c);
++static_assert(offsetof(CONTEXT, Ebp) == 0xb4);
++static_assert(offsetof(CONTEXT, Eip) == 0xb8);
++static_assert(offsetof(CONTEXT, Esp) == 0xc4);
++static_assert(offsetof(CONTEXT, ExtendedRegisters) == 0xcc);
++
+ struct EXCEPTION_POINTERS {
+ 	PEXCEPTION_RECORD ExceptionRecord;
+ 	PCONTEXT ContextRecord;
+@@ -24,6 +78,8 @@ struct EXCEPTION_POINTERS {
+ using PEXCEPTION_POINTERS = EXCEPTION_POINTERS *;
+ typedef LONG (_CC_STDCALL *PVECTORED_EXCEPTION_HANDLER)(PEXCEPTION_POINTERS ExceptionInfo);
+ typedef LONG (_CC_STDCALL *LPTOP_LEVEL_EXCEPTION_FILTER)(PEXCEPTION_POINTERS ExceptionInfo);
++typedef LONG (_CC_CDECL *PEXCEPTION_ROUTINE)(GUEST_PTR ExceptionRecord, GUEST_PTR EstablisherFrame,
++										   GUEST_PTR ContextRecord, GUEST_PTR DispatcherContext);
+ 
+ constexpr LONG EXCEPTION_CONTINUE_EXECUTION = static_cast<LONG>(-1);
+ constexpr LONG EXCEPTION_CONTINUE_SEARCH = 0;
+@@ -39,5 +95,7 @@ PVOID WINAPI AddVectoredExceptionHandler(ULONG First, PVECTORED_EXCEPTION_HANDLE
+ LPTOP_LEVEL_EXCEPTION_FILTER WINAPI SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER lpTopLevelExceptionFilter);
+ LONG WINAPI UnhandledExceptionFilter(PEXCEPTION_POINTERS ExceptionInfo);
+ UINT WINAPI SetErrorMode(UINT uMode);
++GUEST_PTR sehUnwind(GUEST_PTR targetFrame, GUEST_PTR targetIp, PEXCEPTION_RECORD exceptionRecord,
++					GUEST_PTR returnValue);
+ 
+ } // namespace kernel32
+diff --git a/dll/kernel32/fileapi.cpp b/dll/kernel32/fileapi.cpp
+index a4c52db..389c6ba 100644
+--- a/dll/kernel32/fileapi.cpp
++++ b/dll/kernel32/fileapi.cpp
+@@ -825,6 +825,22 @@ BOOL WINAPI GetVolumeInformationW(LPCWSTR lpRootPathName, LPWSTR lpVolumeNameBuf
+ 	return TRUE;
+ }
+ 
++BOOL WINAPI GetVolumeInformationByHandleW(HANDLE hFile, LPWSTR lpVolumeNameBuffer, DWORD nVolumeNameSize,
++										  LPDWORD lpVolumeSerialNumber, LPDWORD lpMaximumComponentLength,
++										  LPDWORD lpFileSystemFlags, LPWSTR lpFileSystemNameBuffer,
++										  DWORD nFileSystemNameSize) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("GetVolumeInformationByHandleW(%p)\n", hFile);
++	auto file = wibo::handles().getAs<FsObject>(hFile);
++	if (!file || !file->valid()) {
++		setLastError(ERROR_INVALID_HANDLE);
++		return FALSE;
++	}
++	return GetVolumeInformationW(nullptr, lpVolumeNameBuffer, nVolumeNameSize, lpVolumeSerialNumber,
++								 lpMaximumComponentLength, lpFileSystemFlags, lpFileSystemNameBuffer,
++								 nFileSystemNameSize);
++}
++
+ LONG WINAPI CompareFileTime(const FILETIME *lpFileTime1, const FILETIME *lpFileTime2) {
+ 	HOST_CONTEXT_GUARD();
+ 	DEBUG_LOG("CompareFileTime(%p, %p)\n", lpFileTime1, lpFileTime2);
+@@ -1039,6 +1055,17 @@ HANDLE WINAPI CreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShar
+ 		return INVALID_HANDLE_VALUE;
+ 	}
+ 
++	if (std::string_view(lpFileName).rfind("\\\\.\\pipe\\VCTIP_", 0) == 0) {
++		int fd = open("/dev/null", O_RDWR);
++		if (fd >= 0) {
++			auto fileObj = make_pin<FileObject>(fd);
++			fileObj->canonicalPath = "/dev/null";
++			HANDLE handle = wibo::handles().alloc(std::move(fileObj), 0, 0);
++			DEBUG_LOG("CreateFileA(VCTIP pipe) -> %p\n", handle);
++			return handle;
++		}
++	}
++
+ 	HANDLE consoleHandle = INVALID_HANDLE_VALUE;
+ 	if (tryOpenConsoleDevice(dwDesiredAccess, dwShareMode, dwCreationDisposition, dwFlagsAndAttributes, consoleHandle,
+ 							 std::string(lpFileName))) {
+@@ -1590,6 +1617,37 @@ DWORD WINAPI GetFileSize(HANDLE hFile, LPDWORD lpFileSizeHigh) {
+ 	return static_cast<DWORD>(uSize & 0xFFFFFFFFu);
+ }
+ 
++BOOL WINAPI GetFileSizeEx(HANDLE hFile, PLARGE_INTEGER lpFileSize) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("GetFileSizeEx(%p, %p)\n", hFile, lpFileSize);
++	if (!lpFileSize) {
++		setLastError(ERROR_INVALID_PARAMETER);
++		return FALSE;
++	}
++	auto file = wibo::handles().getAs<FileObject>(hFile);
++	if (!file || !file->valid()) {
++		setLastError(ERROR_INVALID_HANDLE);
++		return FALSE;
++	}
++	struct stat st{};
++	if (fstat(file->fd, &st) != 0) {
++		setLastErrorFromErrno();
++		return FALSE;
++	}
++	lpFileSize->QuadPart = static_cast<LONGLONG>(st.st_size);
++	return TRUE;
++}
++
++BOOL WINAPI SetFileAttributesW(LPCWSTR lpFileName, DWORD dwFileAttributes) {
++	HOST_CONTEXT_GUARD();
++	if (!lpFileName) {
++		setLastError(ERROR_INVALID_PARAMETER);
++		return FALSE;
++	}
++	auto name = wideStringToString(lpFileName);
++	return SetFileAttributesA(name.c_str(), dwFileAttributes);
++}
++
+ BOOL WINAPI GetFileTime(HANDLE hFile, LPFILETIME lpCreationTime, LPFILETIME lpLastAccessTime,
+ 						LPFILETIME lpLastWriteTime) {
+ 	HOST_CONTEXT_GUARD();
+@@ -1740,6 +1798,157 @@ BOOL WINAPI GetFileInformationByHandle(HANDLE hFile, LPBY_HANDLE_FILE_INFORMATIO
+ 	return TRUE;
+ }
+ 
++BOOL WINAPI GetFileInformationByHandleEx(HANDLE hFile, DWORD FileInformationClass, LPVOID lpFileInformation,
++										 DWORD dwBufferSize) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("GetFileInformationByHandleEx(%p, %u, %p, %u)\n", hFile, FileInformationClass, lpFileInformation,
++			  dwBufferSize);
++	if (!lpFileInformation) {
++		setLastError(ERROR_INVALID_PARAMETER);
++		return FALSE;
++	}
++	auto file = wibo::handles().getAs<FsObject>(hFile);
++	if (!file || !file->valid()) {
++		setLastError(ERROR_INVALID_HANDLE);
++		return FALSE;
++	}
++	struct stat st{};
++	if (fstat(file->fd, &st) != 0) {
++		setLastErrorFromErrno();
++		return FALSE;
++	}
++	bool isDirectory = S_ISDIR(st.st_mode);
++	switch (FileInformationClass) {
++	case FILE_BASIC_INFO_CLASS: {
++		if (dwBufferSize < sizeof(FILE_BASIC_INFO)) {
++			setLastError(ERROR_INSUFFICIENT_BUFFER);
++			return FALSE;
++		}
++		auto *info = static_cast<FILE_BASIC_INFO *>(lpFileInformation);
++		FILETIME ft{};
++		toFileTime(changeTimespec(st), ft);
++		info->CreationTime.QuadPart =
++			(static_cast<LONGLONG>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
++		info->CreationTime.u.LowPart = ft.dwLowDateTime;
++		info->CreationTime.u.HighPart = static_cast<LONG>(ft.dwHighDateTime);
++		toFileTime(accessTimespec(st), ft);
++		info->LastAccessTime.u.LowPart = ft.dwLowDateTime;
++		info->LastAccessTime.u.HighPart = static_cast<LONG>(ft.dwHighDateTime);
++		toFileTime(modifyTimespec(st), ft);
++		info->LastWriteTime.u.LowPart = ft.dwLowDateTime;
++		info->LastWriteTime.u.HighPart = static_cast<LONG>(ft.dwHighDateTime);
++		toFileTime(changeTimespec(st), ft);
++		info->ChangeTime.u.LowPart = ft.dwLowDateTime;
++		info->ChangeTime.u.HighPart = static_cast<LONG>(ft.dwHighDateTime);
++		info->FileAttributes = buildFileAttributes(st, isDirectory);
++		return TRUE;
++	}
++	case FILE_STANDARD_INFO_CLASS: {
++		if (dwBufferSize < sizeof(FILE_STANDARD_INFO)) {
++			setLastError(ERROR_INSUFFICIENT_BUFFER);
++			return FALSE;
++		}
++		auto *info = static_cast<FILE_STANDARD_INFO *>(lpFileInformation);
++		uint64_t size = isDirectory ? 0 : static_cast<uint64_t>(st.st_size);
++		uint64_t allocation = static_cast<uint64_t>(st.st_blocks) * 512ULL;
++		if (allocation < size) {
++			allocation = size;
++		}
++		info->AllocationSize.QuadPart = static_cast<LONGLONG>(allocation);
++		info->EndOfFile.QuadPart = static_cast<LONGLONG>(size);
++		info->NumberOfLinks = static_cast<DWORD>(st.st_nlink);
++		info->DeletePending = file->deletePending ? TRUE : FALSE;
++		info->Directory = isDirectory ? TRUE : FALSE;
++		return TRUE;
++	}
++	case FILE_NAME_INFO_CLASS: {
++		if (dwBufferSize < sizeof(FILE_NAME_INFO)) {
++			setLastError(ERROR_INSUFFICIENT_BUFFER);
++			return FALSE;
++		}
++		auto *info = static_cast<FILE_NAME_INFO *>(lpFileInformation);
++		std::string path;
++		if (!file->canonicalPath.empty()) {
++			path = files::pathToWindows(file->canonicalPath);
++		}
++		auto wide = stringToWideString(path.c_str(), path.size());
++		size_t charCount = wide.empty() ? 0 : wide.size() - 1;
++		size_t bytes = charCount * sizeof(WCHAR);
++		info->FileNameLength = static_cast<DWORD>(bytes);
++		if (dwBufferSize < offsetof(FILE_NAME_INFO, FileName) + bytes) {
++			setLastError(ERROR_INSUFFICIENT_BUFFER);
++			return FALSE;
++		}
++		if (bytes > 0) {
++			std::memcpy(info->FileName, wide.data(), bytes);
++		}
++		return TRUE;
++	}
++	case 13: { // FileRemoteProtocolInfo
++		if (dwBufferSize < 116) {
++			setLastError(ERROR_INSUFFICIENT_BUFFER);
++			return FALSE;
++		}
++		std::memset(lpFileInformation, 0, dwBufferSize);
++		auto *words = static_cast<USHORT *>(lpFileInformation);
++		words[0] = 1;
++		words[1] = 116;
++		return TRUE;
++	}
++	case 18: { // FileIdInfo
++		if (dwBufferSize < 24) {
++			setLastError(ERROR_INSUFFICIENT_BUFFER);
++			return FALSE;
++		}
++		std::memset(lpFileInformation, 0, 24);
++		auto *bytes = static_cast<uint8_t *>(lpFileInformation);
++		uint64_t fileId = static_cast<uint64_t>(st.st_ino);
++		uint64_t volumeId = static_cast<uint64_t>(st.st_dev);
++		std::memcpy(bytes + 8, &fileId, sizeof(fileId));
++		std::memcpy(bytes + 16, &volumeId, sizeof(volumeId));
++		return TRUE;
++	}
++	case FILE_ATTRIBUTE_TAG_INFO_CLASS: {
++		if (dwBufferSize < sizeof(DWORD) * 2) {
++			setLastError(ERROR_INSUFFICIENT_BUFFER);
++			return FALSE;
++		}
++		auto *out = static_cast<DWORD *>(lpFileInformation);
++		out[0] = buildFileAttributes(st, isDirectory);
++		out[1] = 0;
++		return TRUE;
++	}
++	default:
++		setLastError(ERROR_INVALID_PARAMETER);
++		return FALSE;
++	}
++}
++
++DWORD WINAPI GetFinalPathNameByHandleW(HANDLE hFile, LPWSTR lpszFilePath, DWORD cchFilePath, DWORD dwFlags) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("GetFinalPathNameByHandleW(%p, %p, %u, 0x%x)\n", hFile, lpszFilePath, cchFilePath, dwFlags);
++	(void)dwFlags;
++	auto file = wibo::handles().getAs<FsObject>(hFile);
++	if (!file || !file->valid()) {
++		setLastError(ERROR_INVALID_HANDLE);
++		return 0;
++	}
++	std::string path;
++	if (!file->canonicalPath.empty()) {
++		path = files::pathToWindows(file->canonicalPath);
++	}
++	auto wide = stringToWideString(path.c_str(), path.size());
++	DWORD needed = static_cast<DWORD>(wide.size());
++	if (!lpszFilePath || cchFilePath < needed) {
++		if (lpszFilePath) {
++			setLastError(ERROR_INSUFFICIENT_BUFFER);
++		}
++		return needed;
++	}
++	std::memcpy(lpszFilePath, wide.data(), wide.size() * sizeof(WCHAR));
++	return needed - 1;
++}
++
+ DWORD WINAPI GetFileType(HANDLE hFile) {
+ 	HOST_CONTEXT_GUARD();
+ 	DEBUG_LOG("GetFileType(%p) ", hFile);
+diff --git a/dll/kernel32/fileapi.h b/dll/kernel32/fileapi.h
+index b716258..998f312 100644
+--- a/dll/kernel32/fileapi.h
++++ b/dll/kernel32/fileapi.h
+@@ -17,6 +17,32 @@ struct BY_HANDLE_FILE_INFORMATION {
+ };
+ 
+ using PBY_HANDLE_FILE_INFORMATION = BY_HANDLE_FILE_INFORMATION *;
++
++struct FILE_BASIC_INFO {
++	LARGE_INTEGER CreationTime;
++	LARGE_INTEGER LastAccessTime;
++	LARGE_INTEGER LastWriteTime;
++	LARGE_INTEGER ChangeTime;
++	DWORD FileAttributes;
++};
++
++struct FILE_STANDARD_INFO {
++	LARGE_INTEGER AllocationSize;
++	LARGE_INTEGER EndOfFile;
++	DWORD NumberOfLinks;
++	BOOLEAN DeletePending;
++	BOOLEAN Directory;
++};
++
++struct FILE_NAME_INFO {
++	DWORD FileNameLength;
++	WCHAR FileName[1];
++};
++
++constexpr DWORD FILE_BASIC_INFO_CLASS = 0;
++constexpr DWORD FILE_STANDARD_INFO_CLASS = 1;
++constexpr DWORD FILE_NAME_INFO_CLASS = 2;
++constexpr DWORD FILE_ATTRIBUTE_TAG_INFO_CLASS = 9;
+ using LPBY_HANDLE_FILE_INFORMATION = BY_HANDLE_FILE_INFORMATION *;
+ 
+ constexpr DWORD CREATE_NEW = 1;
+@@ -108,12 +134,17 @@ BOOL WINAPI SetEndOfFile(HANDLE hFile);
+ BOOL WINAPI CreateDirectoryA(LPCSTR lpPathName, LPSECURITY_ATTRIBUTES lpSecurityAttributes);
+ BOOL WINAPI RemoveDirectoryA(LPCSTR lpPathName);
+ BOOL WINAPI SetFileAttributesA(LPCSTR lpFileName, DWORD dwFileAttributes);
++BOOL WINAPI SetFileAttributesW(LPCWSTR lpFileName, DWORD dwFileAttributes);
+ DWORD WINAPI GetFileSize(HANDLE hFile, LPDWORD lpFileSizeHigh);
++BOOL WINAPI GetFileSizeEx(HANDLE hFile, PLARGE_INTEGER lpFileSize);
+ BOOL WINAPI GetFileTime(HANDLE hFile, LPFILETIME lpCreationTime, LPFILETIME lpLastAccessTime,
+ 						LPFILETIME lpLastWriteTime);
+ BOOL WINAPI SetFileTime(HANDLE hFile, const FILETIME *lpCreationTime, const FILETIME *lpLastAccessTime,
+ 						const FILETIME *lpLastWriteTime);
+ BOOL WINAPI GetFileInformationByHandle(HANDLE hFile, LPBY_HANDLE_FILE_INFORMATION lpFileInformation);
++BOOL WINAPI GetFileInformationByHandleEx(HANDLE hFile, DWORD FileInformationClass, LPVOID lpFileInformation,
++										 DWORD dwBufferSize);
++DWORD WINAPI GetFinalPathNameByHandleW(HANDLE hFile, LPWSTR lpszFilePath, DWORD cchFilePath, DWORD dwFlags);
+ DWORD WINAPI GetFileType(HANDLE hFile);
+ LONG WINAPI CompareFileTime(const FILETIME *lpFileTime1, const FILETIME *lpFileTime2);
+ BOOL WINAPI GetVolumeInformationA(LPCSTR lpRootPathName, LPSTR lpVolumeNameBuffer, DWORD nVolumeNameSize,
+@@ -122,5 +153,9 @@ BOOL WINAPI GetVolumeInformationA(LPCSTR lpRootPathName, LPSTR lpVolumeNameBuffe
+ BOOL WINAPI GetVolumeInformationW(LPCWSTR lpRootPathName, LPWSTR lpVolumeNameBuffer, DWORD nVolumeNameSize,
+ 								  LPDWORD lpVolumeSerialNumber, LPDWORD lpMaximumComponentLength,
+ 								  LPDWORD lpFileSystemFlags, LPWSTR lpFileSystemNameBuffer, DWORD nFileSystemNameSize);
++BOOL WINAPI GetVolumeInformationByHandleW(HANDLE hFile, LPWSTR lpVolumeNameBuffer, DWORD nVolumeNameSize,
++										  LPDWORD lpVolumeSerialNumber, LPDWORD lpMaximumComponentLength,
++										  LPDWORD lpFileSystemFlags, LPWSTR lpFileSystemNameBuffer,
++										  DWORD nFileSystemNameSize);
+ 
+ } // namespace kernel32
+diff --git a/dll/kernel32/interlockedapi.cpp b/dll/kernel32/interlockedapi.cpp
+index 90657fb..2be7b4b 100644
+--- a/dll/kernel32/interlockedapi.cpp
++++ b/dll/kernel32/interlockedapi.cpp
+@@ -91,4 +91,24 @@ PSLIST_ENTRY WINAPI InterlockedPopEntrySList(PSLIST_HEADER ListHead) {
+ 	return entry;
+ }
+ 
++PSLIST_ENTRY WINAPI InterlockedFlushSList(PSLIST_HEADER ListHead) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("InterlockedFlushSList(%p)\n", ListHead);
++	if (!ListHead) {
++		return nullptr;
++	}
++	std::lock_guard<std::mutex> guard(g_slistLock);
++	GUEST_PTR head = ListHead->Head;
++	ListHead->Head = GUEST_NULL;
++	ListHead->Depth = 0;
++	ListHead->Sequence++;
++	return fromGuestPtr<SLIST_ENTRY>(head);
++}
++
++USHORT WINAPI QueryDepthSList(PSLIST_HEADER ListHead) {
++	HOST_CONTEXT_GUARD();
++	VERBOSE_LOG("QueryDepthSList(%p)\n", ListHead);
++	return ListHead ? ListHead->Depth : 0;
++}
++
+ } // namespace kernel32
+diff --git a/dll/kernel32/interlockedapi.h b/dll/kernel32/interlockedapi.h
+index 37d977f..8ee6e04 100644
+--- a/dll/kernel32/interlockedapi.h
++++ b/dll/kernel32/interlockedapi.h
+@@ -26,5 +26,7 @@ long long WINAPI InterlockedCompareExchange64(long long volatile *Destination, l
+ void WINAPI InitializeSListHead(PSLIST_HEADER ListHead);
+ PSLIST_ENTRY WINAPI InterlockedPushEntrySList(PSLIST_HEADER ListHead, PSLIST_ENTRY ListEntry);
+ PSLIST_ENTRY WINAPI InterlockedPopEntrySList(PSLIST_HEADER ListHead);
++PSLIST_ENTRY WINAPI InterlockedFlushSList(PSLIST_HEADER ListHead);
++USHORT WINAPI QueryDepthSList(PSLIST_HEADER ListHead);
+ 
+ } // namespace kernel32
+diff --git a/dll/kernel32/libloaderapi.cpp b/dll/kernel32/libloaderapi.cpp
+index a128770..226af82 100644
+--- a/dll/kernel32/libloaderapi.cpp
++++ b/dll/kernel32/libloaderapi.cpp
+@@ -4,6 +4,7 @@
+ #include "errors.h"
+ #include "files.h"
+ #include "modules.h"
++#include "processthreadsapi.h"
+ #include "resources.h"
+ #include "strutil.h"
+ #include "types.h"
+@@ -82,6 +83,39 @@ HMODULE WINAPI GetModuleHandleW(LPCWSTR lpModuleName) {
+ 	return GetModuleHandleA(nullptr);
+ }
+ 
++BOOL WINAPI GetModuleHandleExA(DWORD dwFlags, LPCSTR lpModuleName, HMODULE *phModule) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("GetModuleHandleExA(%x, %s, %p)\n", dwFlags, lpModuleName ? lpModuleName : "(null)", phModule);
++	if (!phModule) {
++		setLastError(ERROR_INVALID_PARAMETER);
++		return FALSE;
++	}
++	*phModule = NO_HANDLE;
++	if ((dwFlags & ~GET_MODULE_HANDLE_EX_VALID_FLAGS) != 0 ||
++		((dwFlags & GET_MODULE_HANDLE_EX_FLAG_PIN) && (dwFlags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT))) {
++		setLastError(ERROR_INVALID_PARAMETER);
++		return FALSE;
++	}
++
++	wibo::ModuleInfo *module = nullptr;
++	if (dwFlags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) {
++		module = wibo::moduleInfoFromAddress(const_cast<void *>(reinterpret_cast<const void *>(lpModuleName)));
++	} else {
++		module = wibo::findLoadedModule(lpModuleName);
++	}
++	if (!module) {
++		setLastError(ERROR_MOD_NOT_FOUND);
++		return FALSE;
++	}
++	if (dwFlags & GET_MODULE_HANDLE_EX_FLAG_PIN) {
++		module->refCount = UINT_MAX;
++	} else if (!(dwFlags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT) && module->refCount != UINT_MAX) {
++		module->refCount++;
++	}
++	*phModule = module->handle;
++	return TRUE;
++}
++
+ BOOL WINAPI GetModuleHandleExW(DWORD dwFlags, LPCWSTR lpModuleName, HMODULE *phModule) {
+ 	HOST_CONTEXT_GUARD();
+ 	DEBUG_LOG("GetModuleHandleExW(%x, %p, %p)\n", dwFlags, lpModuleName, phModule);
+@@ -324,6 +358,13 @@ BOOL WINAPI FreeLibrary(HMODULE hLibModule) {
+ 	return TRUE;
+ }
+ 
++void WINAPI FreeLibraryAndExitThread(HMODULE hLibModule, DWORD dwExitCode) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("FreeLibraryAndExitThread(%p, %u)\n", hLibModule, dwExitCode);
++	FreeLibrary(hLibModule);
++	ExitThread(dwExitCode);
++}
++
+ FARPROC WINAPI GetProcAddress(HMODULE hModule, LPCSTR lpProcName) {
+ 	HOST_CONTEXT_GUARD();
+ 	FARPROC result;
+diff --git a/dll/kernel32/libloaderapi.h b/dll/kernel32/libloaderapi.h
+index 7d29e0e..5ef2bf7 100644
+--- a/dll/kernel32/libloaderapi.h
++++ b/dll/kernel32/libloaderapi.h
+@@ -7,6 +7,7 @@ namespace kernel32 {
+ BOOL WINAPI DisableThreadLibraryCalls(HMODULE hLibModule);
+ HMODULE WINAPI GetModuleHandleA(LPCSTR lpModuleName);
+ HMODULE WINAPI GetModuleHandleW(LPCWSTR lpModuleName);
++BOOL WINAPI GetModuleHandleExA(DWORD dwFlags, LPCSTR lpModuleName, HMODULE *phModule);
+ BOOL WINAPI GetModuleHandleExW(DWORD dwFlags, LPCWSTR lpModuleName, HMODULE *phModule);
+ DWORD WINAPI GetModuleFileNameA(HMODULE hModule, LPSTR lpFilename, DWORD nSize);
+ DWORD WINAPI GetModuleFileNameW(HMODULE hModule, LPWSTR lpFilename, DWORD nSize);
+@@ -22,6 +23,7 @@ HMODULE WINAPI LoadLibraryW(LPCWSTR lpLibFileName);
+ HMODULE WINAPI LoadLibraryExA(LPCSTR lpLibFileName, HANDLE hFile, DWORD dwFlags);
+ HMODULE WINAPI LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags);
+ BOOL WINAPI FreeLibrary(HMODULE hLibModule);
++[[noreturn]] void WINAPI FreeLibraryAndExitThread(HMODULE hLibModule, DWORD dwExitCode);
+ FARPROC WINAPI GetProcAddress(HMODULE hModule, LPCSTR lpProcName);
+ 
+ } // namespace kernel32
+diff --git a/dll/kernel32/processthreadsapi.cpp b/dll/kernel32/processthreadsapi.cpp
+index 46e4a8d..add64c9 100644
+--- a/dll/kernel32/processthreadsapi.cpp
++++ b/dll/kernel32/processthreadsapi.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include <cerrno>
+ #include <csignal>
++#include <sched.h>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -731,4 +732,23 @@ BOOL WINAPI SetThreadStackGuarantee(PULONG StackSizeInBytes) {
+ 	return TRUE;
+ }
+ 
++BOOL WINAPI SwitchToThread() {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("SwitchToThread()\n");
++#ifdef __linux__
++	return sched_yield() == 0 ? TRUE : FALSE;
++#else
++	return FALSE;
++#endif
++}
++
++DWORD WINAPI QueueUserAPC(PAPCFUNC pfnAPC, HANDLE hThread, ULONG_PTR dwData) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("STUB: QueueUserAPC(%p, %p, %lu)\n", pfnAPC, hThread, dwData);
++	(void)pfnAPC;
++	(void)hThread;
++	(void)dwData;
++	return 1;
++}
++
+ } // namespace kernel32
+diff --git a/dll/kernel32/processthreadsapi.h b/dll/kernel32/processthreadsapi.h
+index 1d8e3ac..3cc08a7 100644
+--- a/dll/kernel32/processthreadsapi.h
++++ b/dll/kernel32/processthreadsapi.h
+@@ -63,6 +63,7 @@ constexpr DWORD TLS_OUT_OF_INDEXES = 0xFFFFFFFFu;
+ constexpr DWORD NORMAL_PRIORITY_CLASS = 0x00000020;
+ 
+ typedef DWORD(_CC_STDCALL *LPTHREAD_START_ROUTINE)(LPVOID);
++typedef void(_CC_STDCALL *PAPCFUNC)(ULONG_PTR);
+ 
+ namespace kernel32 {
+ 
+@@ -105,4 +106,8 @@ void WINAPI GetStartupInfoA(LPSTARTUPINFOA lpStartupInfo);
+ void WINAPI GetStartupInfoW(LPSTARTUPINFOW lpStartupInfo);
+ BOOL WINAPI SetThreadStackGuarantee(PULONG StackSizeInBytes);
+ 
++BOOL WINAPI SwitchToThread();
++
++DWORD WINAPI QueueUserAPC(PAPCFUNC pfnAPC, HANDLE hThread, ULONG_PTR dwData);
++
+ } // namespace kernel32
+diff --git a/dll/kernel32/stringapiset.cpp b/dll/kernel32/stringapiset.cpp
+index c85a159..2183bc5 100644
+--- a/dll/kernel32/stringapiset.cpp
++++ b/dll/kernel32/stringapiset.cpp
+@@ -6,23 +6,309 @@
+ #include "internal.h"
+ #include "strutil.h"
+ 
++#include <cerrno>
+ #include <cstring>
+ #include <cwctype>
++#include <iconv.h>
+ #include <string>
+ #include <vector>
++#include "winnls.h"
+ 
+ namespace kernel32 {
+ 
++namespace {
++
++const char *codepageToIconvName(UINT codePage) {
++	switch (codePage) {
++	case 65001:
++		return "UTF-8";
++	case 1252:
++		return "CP1252";
++	case 28591:
++		return "ISO-8859-1";
++	case 949:
++		return "CP949";
++	case 932:
++		return "CP932";
++	case 936:
++		return "GBK";
++	case 950:
++		return "BIG5";
++	case 20127:
++		return "ASCII";
++	case 437:
++		return "CP437";
++	case 850:
++		return "CP850";
++	case 1250:
++		return "CP1250";
++	case 1251:
++		return "CP1251";
++	case 1253:
++		return "CP1253";
++	case 1254:
++		return "CP1254";
++	case 1255:
++		return "CP1255";
++	case 1256:
++		return "CP1256";
++	case 1257:
++		return "CP1257";
++	case 1258:
++		return "CP1258";
++	default:
++		return nullptr;
++	}
++}
++
++UINT resolveCodePage(UINT codePage) {
++	if (codePage == 0 || codePage == 2) { // CP_ACP / CP_OEMCP not distinguished
++		return kernel32::GetACP();
++	}
++	if (codePage == 1) { // CP_OEMCP
++		return 437;
++	}
++	return codePage;
++}
++
++constexpr uint16_t kCp1252High[32] = {
++	0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
++	0x2039, 0x0152, 0x008D, 0x017D, 0x008F, 0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
++	0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
++};
++
++struct Cp1252Reverse {
++	uint16_t unicode;
++	uint8_t byte;
++};
++
++constexpr Cp1252Reverse kCp1252Reverse[] = {
++	{0x20AC, 0x80}, {0x201A, 0x82}, {0x0192, 0x83}, {0x201E, 0x84}, {0x2026, 0x85}, {0x2020, 0x86},
++	{0x2021, 0x87}, {0x02C6, 0x88}, {0x2030, 0x89}, {0x0160, 0x8A}, {0x2039, 0x8B}, {0x0152, 0x8C},
++	{0x017D, 0x8E}, {0x2018, 0x91}, {0x2019, 0x92}, {0x201C, 0x93}, {0x201D, 0x94}, {0x2022, 0x95},
++	{0x2013, 0x96}, {0x2014, 0x97}, {0x02DC, 0x98}, {0x2122, 0x99}, {0x0161, 0x9A}, {0x203A, 0x9B},
++	{0x0153, 0x9C}, {0x017E, 0x9E}, {0x0178, 0x9F},
++};
++
++bool cp1252Encode(uint16_t ch, uint8_t &out) {
++	if (ch <= 0x7F || (ch >= 0xA0 && ch <= 0xFF)) {
++		out = static_cast<uint8_t>(ch);
++		return true;
++	}
++	for (const auto &entry : kCp1252Reverse) {
++		if (entry.unicode == ch) {
++			out = entry.byte;
++			return true;
++		}
++	}
++	return false;
++}
++
++void appendUtf8(std::vector<uint8_t> &out, uint32_t cp) {
++	if (cp <= 0x7F) {
++		out.push_back(static_cast<uint8_t>(cp));
++	} else if (cp <= 0x7FF) {
++		out.push_back(static_cast<uint8_t>(0xC0 | (cp >> 6)));
++		out.push_back(static_cast<uint8_t>(0x80 | (cp & 0x3F)));
++	} else if (cp <= 0xFFFF) {
++		out.push_back(static_cast<uint8_t>(0xE0 | (cp >> 12)));
++		out.push_back(static_cast<uint8_t>(0x80 | ((cp >> 6) & 0x3F)));
++		out.push_back(static_cast<uint8_t>(0x80 | (cp & 0x3F)));
++	} else {
++		out.push_back(static_cast<uint8_t>(0xF0 | (cp >> 18)));
++		out.push_back(static_cast<uint8_t>(0x80 | ((cp >> 12) & 0x3F)));
++		out.push_back(static_cast<uint8_t>(0x80 | ((cp >> 6) & 0x3F)));
++		out.push_back(static_cast<uint8_t>(0x80 | (cp & 0x3F)));
++	}
++}
++
++bool decodeUtf8(const uint8_t *src, size_t len, std::vector<uint16_t> &out, bool strict) {
++	out.clear();
++	out.reserve(len + 1);
++	for (size_t i = 0; i < len;) {
++		uint8_t b = src[i];
++		if (b < 0x80) {
++			out.push_back(b);
++			++i;
++			continue;
++		}
++		uint32_t cp = 0;
++		size_t need = 0;
++		if ((b & 0xE0) == 0xC0) {
++			cp = b & 0x1F;
++			need = 1;
++		} else if ((b & 0xF0) == 0xE0) {
++			cp = b & 0x0F;
++			need = 2;
++		} else if ((b & 0xF8) == 0xF0) {
++			cp = b & 0x07;
++			need = 3;
++		} else {
++			if (strict) {
++				return false;
++			}
++			out.push_back(0xFFFD);
++			++i;
++			continue;
++		}
++		if (i + need >= len + 0 && i + need > len - 1) {
++			if (i + need >= len) {
++				if (strict) {
++					return false;
++				}
++				out.push_back(0xFFFD);
++				++i;
++				continue;
++			}
++		}
++		bool valid = true;
++		for (size_t j = 1; j <= need; ++j) {
++			if ((src[i + j] & 0xC0) != 0x80) {
++				valid = false;
++				break;
++			}
++			cp = (cp << 6) | (src[i + j] & 0x3F);
++		}
++		if (!valid || (need == 1 && cp < 0x80) || (need == 2 && cp < 0x800) || (need == 3 && cp < 0x10000) ||
++			cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
++			if (strict) {
++				return false;
++			}
++			out.push_back(0xFFFD);
++			++i;
++			continue;
++		}
++		i += need + 1;
++		if (cp <= 0xFFFF) {
++			out.push_back(static_cast<uint16_t>(cp));
++		} else {
++			cp -= 0x10000;
++			out.push_back(static_cast<uint16_t>(0xD800 + (cp >> 10)));
++			out.push_back(static_cast<uint16_t>(0xDC00 + (cp & 0x3FF)));
++		}
++	}
++	return true;
++}
++
++void appendUtf16(std::vector<uint8_t> &bytes, uint16_t ch);
++
++bool iconvMultiByteToWide(UINT codePage, const uint8_t *src, size_t len, std::vector<uint16_t> &out, bool strict) {
++	const char *from = codepageToIconvName(codePage);
++	if (!from) {
++		return false;
++	}
++	iconv_t cd = iconv_open("UTF-16LE", from);
++	if (cd == reinterpret_cast<iconv_t>(-1)) {
++		return false;
++	}
++	out.clear();
++	std::vector<uint8_t> bytes;
++	bytes.reserve(len * 2 + 2);
++	char *inPtr = const_cast<char *>(reinterpret_cast<const char *>(src));
++	size_t inLeft = len;
++	char buffer[4096];
++	while (inLeft > 0) {
++		char *outPtr = buffer;
++		size_t outLeft = sizeof(buffer);
++		size_t result = iconv(cd, &inPtr, &inLeft, &outPtr, &outLeft);
++		bytes.insert(bytes.end(), buffer, outPtr);
++		if (result == static_cast<size_t>(-1)) {
++			if (errno == E2BIG) {
++				continue;
++			}
++			if (strict) {
++				iconv_close(cd);
++				return false;
++			}
++			if (inPtr && inLeft > 0) {
++				++inPtr;
++				--inLeft;
++			} else {
++				break;
++			}
++			appendUtf16(bytes, 0xFFFD);
++		}
++	}
++	iconv_close(cd);
++	out.resize(bytes.size() / 2);
++	if (!bytes.empty()) {
++		std::memcpy(out.data(), bytes.data(), bytes.size());
++	}
++	return true;
++}
++
++void appendUtf16(std::vector<uint8_t> &bytes, uint16_t ch) {
++	bytes.push_back(static_cast<uint8_t>(ch & 0xFF));
++	bytes.push_back(static_cast<uint8_t>(ch >> 8));
++}
++
++bool iconvWideToMultiByte(UINT codePage, const uint16_t *src, size_t wcharLen, std::vector<uint8_t> &out,
++						  bool strict, uint8_t defaultByte, bool &usedDefault) {
++	const char *to = codepageToIconvName(codePage);
++	if (!to) {
++		return false;
++	}
++	iconv_t cd = iconv_open(to, "UTF-16LE");
++	if (cd == reinterpret_cast<iconv_t>(-1)) {
++		return false;
++	}
++	out.clear();
++	std::vector<uint8_t> input;
++	input.reserve(wcharLen * 2);
++	for (size_t i = 0; i < wcharLen; ++i) {
++		input.push_back(static_cast<uint8_t>(src[i] & 0xFF));
++		input.push_back(static_cast<uint8_t>(src[i] >> 8));
++	}
++	char *inPtr = reinterpret_cast<char *>(input.data());
++	size_t inLeft = input.size();
++	char buffer[4096];
++	while (inLeft > 0) {
++		char *outPtr = buffer;
++		size_t outLeft = sizeof(buffer);
++		size_t result = iconv(cd, &inPtr, &inLeft, &outPtr, &outLeft);
++		out.insert(out.end(), buffer, outPtr);
++		if (result == static_cast<size_t>(-1)) {
++			if (errno == E2BIG) {
++				continue;
++			}
++			if (errno == EILSEQ || errno == EINVAL) {
++				size_t consume = sizeof(uint16_t);
++				if (inLeft >= 2) {
++					uint16_t ch = static_cast<uint16_t>(static_cast<uint8_t>(inPtr[0])) |
++								  (static_cast<uint16_t>(static_cast<uint8_t>(inPtr[1])) << 8);
++					if (ch >= 0xD800 && ch <= 0xDBFF && inLeft >= 4) {
++						consume = 4;
++					}
++				}
++				if (strict) {
++					iconv_close(cd);
++					return false;
++				}
++				out.push_back(defaultByte);
++				usedDefault = true;
++				if (inPtr && inLeft >= consume) {
++					inPtr += consume;
++					inLeft -= consume;
++				} else {
++					break;
++				}
++				continue;
++			}
++			break;
++		}
++	}
++	iconv_close(cd);
++	return true;
++}
++
++} // namespace
++
+ int WINAPI WideCharToMultiByte(UINT CodePage, DWORD dwFlags, LPCWCH lpWideCharStr, int cchWideChar,
+ 							   LPSTR lpMultiByteStr, int cbMultiByte, LPCCH lpDefaultChar, LPBOOL lpUsedDefaultChar) {
+ 	HOST_CONTEXT_GUARD();
+ 	VERBOSE_LOG("WideCharToMultiByte(%u, %u, %p, %d, %p, %d, %p, %p)\n", CodePage, dwFlags, lpWideCharStr, cchWideChar,
+ 				lpMultiByteStr, cbMultiByte, lpDefaultChar, lpUsedDefaultChar);
+ 
+-	(void)CodePage;
+-	(void)dwFlags;
+-	(void)lpDefaultChar;
+-
+ 	if (!lpWideCharStr || cchWideChar == 0 || cchWideChar < -1 || cbMultiByte < 0 ||
+ 		(cbMultiByte > 0 && !lpMultiByteStr)) {
+ 		setLastError(ERROR_INVALID_PARAMETER);
+@@ -31,26 +317,104 @@ int WINAPI WideCharToMultiByte(UINT CodePage, DWORD dwFlags, LPCWCH lpWideCharSt
+ 	if (lpUsedDefaultChar) {
+ 		*lpUsedDefaultChar = FALSE;
+ 	}
+-	if (cchWideChar == -1) {
+-		cchWideChar = static_cast<int>(wstrlen(lpWideCharStr)) + 1;
++	size_t wcharLen = cchWideChar < 0 ? (wstrlen(lpWideCharStr) + 1) : static_cast<size_t>(cchWideChar);
++	if (wcharLen == 0) {
++		return 0;
++	}
++	UINT cp = resolveCodePage(CodePage);
++	const bool strict = (dwFlags & 0x00000080u) != 0; // WC_ERR_INVALID_CHARS
++	const uint8_t defaultByte = lpDefaultChar ? static_cast<uint8_t>(*lpDefaultChar) : static_cast<uint8_t>('?');
++	bool usedDefault = false;
++	std::vector<uint8_t> out;
++
++	if (cp == 65001) {
++		out.reserve(wcharLen * 3);
++		for (size_t i = 0; i < wcharLen; ++i) {
++			uint16_t ch = lpWideCharStr[i];
++			uint32_t cpValue = ch;
++			if (ch >= 0xD800 && ch <= 0xDBFF) {
++				if (i + 1 < wcharLen && lpWideCharStr[i + 1] >= 0xDC00 && lpWideCharStr[i + 1] <= 0xDFFF) {
++					cpValue = 0x10000 + ((static_cast<uint32_t>(ch) - 0xD800) << 10) +
++							  (static_cast<uint32_t>(lpWideCharStr[++i]) - 0xDC00);
++				} else {
++					if (strict) {
++						setLastError(1113); // ERROR_NO_UNICODE_TRANSLATION
++						return 0;
++					}
++					out.push_back(defaultByte);
++					usedDefault = true;
++					continue;
++				}
++			} else if (ch >= 0xDC00 && ch <= 0xDFFF) {
++				if (strict) {
++					setLastError(1113);
++					return 0;
++				}
++				out.push_back(defaultByte);
++				usedDefault = true;
++				continue;
++			}
++			appendUtf8(out, cpValue);
++		}
++	} else if (cp == 1252 || cp == 28591 || cp == 20127) {
++		out.reserve(wcharLen);
++		for (size_t i = 0; i < wcharLen; ++i) {
++			uint16_t ch = lpWideCharStr[i];
++			if (cp == 1252) {
++				uint8_t byte;
++				if (cp1252Encode(ch, byte)) {
++					out.push_back(byte);
++				} else {
++					out.push_back(defaultByte);
++					usedDefault = true;
++				}
++			} else if (cp == 28591) {
++				if (ch <= 0xFF) {
++					out.push_back(static_cast<uint8_t>(ch));
++				} else {
++					out.push_back(defaultByte);
++					usedDefault = true;
++				}
++			} else {
++				if (ch <= 0x7F) {
++					out.push_back(static_cast<uint8_t>(ch));
++				} else {
++					out.push_back(defaultByte);
++					usedDefault = true;
++				}
++			}
++		}
++	} else {
++		if (!iconvWideToMultiByte(cp, lpWideCharStr, wcharLen, out, strict, defaultByte, usedDefault)) {
++			out.clear();
++			for (size_t i = 0; i < wcharLen; ++i) {
++				uint16_t ch = lpWideCharStr[i];
++				out.push_back(ch <= 0xFF ? static_cast<uint8_t>(ch) : defaultByte);
++			}
++		}
++	}
++	if (lpUsedDefaultChar) {
++		*lpUsedDefaultChar = usedDefault ? TRUE : FALSE;
+ 	}
+ 	if (cbMultiByte == 0) {
+-		return cchWideChar;
++		return static_cast<int>(out.size());
+ 	}
+-	if (cbMultiByte < cchWideChar) {
++	if (!lpMultiByteStr) {
++		setLastError(ERROR_INVALID_PARAMETER);
++		return 0;
++	}
++	if (static_cast<size_t>(cbMultiByte) < out.size()) {
+ 		setLastError(ERROR_INSUFFICIENT_BUFFER);
+ 		return 0;
+ 	}
+-	for (int i = 0; i < cchWideChar; i++) {
+-		lpMultiByteStr[i] = static_cast<char>(lpWideCharStr[i] & 0xFF);
++	if (!out.empty()) {
++		std::memcpy(lpMultiByteStr, out.data(), out.size());
+ 	}
+-
+ 	if (wibo::debugEnabled) {
+-		std::string s(lpMultiByteStr, lpMultiByteStr + cchWideChar);
+-		VERBOSE_LOG("Converted string: [%s] (len %d)\n", s.c_str(), cchWideChar);
++		std::string s(lpMultiByteStr, lpMultiByteStr + out.size());
++		VERBOSE_LOG("Converted string: [%s] (len %zu)\n", s.c_str(), out.size());
+ 	}
+-
+-	return cchWideChar;
++	return static_cast<int>(out.size());
+ }
+ 
+ int WINAPI MultiByteToWideChar(UINT CodePage, DWORD dwFlags, LPCCH lpMultiByteStr, int cbMultiByte,
+@@ -58,34 +422,72 @@ int WINAPI MultiByteToWideChar(UINT CodePage, DWORD dwFlags, LPCCH lpMultiByteSt
+ 	HOST_CONTEXT_GUARD();
+ 	VERBOSE_LOG("MultiByteToWideChar(%u, %u, %d, %d)\n", CodePage, dwFlags, cbMultiByte, cchWideChar);
+ 
+-	(void)CodePage;
+-	(void)dwFlags;
+-
+ 	if (!lpMultiByteStr || cbMultiByte == 0 || cbMultiByte < -1 || cchWideChar < 0 ||
+ 		(cchWideChar > 0 && !lpWideCharStr)) {
+ 		setLastError(ERROR_INVALID_PARAMETER);
+ 		return 0;
+ 	}
+-	if (cbMultiByte == -1) {
+-		cbMultiByte = static_cast<int>(strlen(lpMultiByteStr)) + 1;
++	size_t len = cbMultiByte < 0 ? (strlen(lpMultiByteStr) + 1) : static_cast<size_t>(cbMultiByte);
++	UINT cp = resolveCodePage(CodePage);
++	const bool strict = (dwFlags & 0x00000008u) != 0; // MB_ERR_INVALID_CHARS
++	std::vector<uint16_t> out;
++	if (cp == 65001) {
++		if (!decodeUtf8(reinterpret_cast<const uint8_t *>(lpMultiByteStr), len, out, strict)) {
++			setLastError(1113);
++			return 0;
++		}
++	} else if (cp == 1252 || cp == 28591 || cp == 20127) {
++		out.reserve(len);
++		for (size_t i = 0; i < len; ++i) {
++			uint8_t b = static_cast<uint8_t>(lpMultiByteStr[i]);
++			if (cp == 1252) {
++				if (b >= 0x80 && b <= 0x9F) {
++					out.push_back(kCp1252High[b - 0x80]);
++				} else {
++					out.push_back(b);
++				}
++			} else if (cp == 28591) {
++				out.push_back(b);
++			} else {
++				if (b <= 0x7F) {
++					out.push_back(b);
++				} else {
++					if (strict) {
++						setLastError(1113);
++						return 0;
++					}
++					out.push_back(0xFFFD);
++				}
++			}
++		}
++	} else {
++		if (!iconvMultiByteToWide(cp, reinterpret_cast<const uint8_t *>(lpMultiByteStr), len, out, strict)) {
++			out.clear();
++			out.reserve(len);
++			for (size_t i = 0; i < len; ++i) {
++				out.push_back(static_cast<uint8_t>(lpMultiByteStr[i]));
++			}
++		}
++	}
++	if (wibo::debugEnabled) {
++		std::string s(lpMultiByteStr, lpMultiByteStr + len);
++		VERBOSE_LOG("Converting string: [%s] (len %zu)\n", s.c_str(), len);
+ 	}
+-
+ 	if (cchWideChar == 0) {
+-		return cbMultiByte;
++		return static_cast<int>(out.size());
+ 	}
+-	if (cchWideChar < cbMultiByte) {
+-		setLastError(ERROR_INSUFFICIENT_BUFFER);
++	if (!lpWideCharStr) {
++		setLastError(ERROR_INVALID_PARAMETER);
+ 		return 0;
+ 	}
+-	if (wibo::debugEnabled) {
+-		std::string s(lpMultiByteStr, lpMultiByteStr + cbMultiByte);
+-		VERBOSE_LOG("Converting string: [%s] (len %d)\n", s.c_str(), cbMultiByte);
++	if (static_cast<size_t>(cchWideChar) < out.size()) {
++		setLastError(ERROR_INSUFFICIENT_BUFFER);
++		return 0;
+ 	}
+-
+-	for (int i = 0; i < cbMultiByte; i++) {
+-		lpWideCharStr[i] = static_cast<uint16_t>(lpMultiByteStr[i] & 0xFF);
++	if (!out.empty()) {
++		std::memcpy(lpWideCharStr, out.data(), out.size() * sizeof(uint16_t));
+ 	}
+-	return cbMultiByte;
++	return static_cast<int>(out.size());
+ }
+ 
+ BOOL WINAPI GetStringTypeW(DWORD dwInfoType, LPCWCH lpSrcStr, int cchSrc, LPWORD lpCharType) {
+diff --git a/dll/kernel32/synchapi.cpp b/dll/kernel32/synchapi.cpp
+index 8efeb3e..0f50880 100644
+--- a/dll/kernel32/synchapi.cpp
++++ b/dll/kernel32/synchapi.cpp
+@@ -420,6 +420,24 @@ struct WaitBlock {
+ 	std::condition_variable cv;
+ };
+ 
++struct CondVarState {
++	std::mutex mutex;
++	std::condition_variable cv;
++	unsigned long generation = 0;
++};
++
++std::mutex g_condVarMapMutex;
++std::unordered_map<PCONDITION_VARIABLE, std::shared_ptr<CondVarState>> g_condVarStates;
++
++std::shared_ptr<CondVarState> getCondVarState(PCONDITION_VARIABLE cv) {
++	std::lock_guard lk(g_condVarMapMutex);
++	auto &slot = g_condVarStates[cv];
++	if (!slot) {
++		slot = std::make_shared<CondVarState>();
++	}
++	return slot;
++}
++
+ struct InitOnceState {
+ 	std::mutex mutex;
+ 	std::condition_variable cv;
+@@ -547,6 +565,14 @@ HANDLE WINAPI CreateMutexA(LPSECURITY_ATTRIBUTES lpMutexAttributes, BOOL bInitia
+ 						lpName ? reinterpret_cast<LPCWSTR>(wideName.data()) : nullptr);
+ }
+ 
++HANDLE WINAPI CreateMutexExW(LPSECURITY_ATTRIBUTES lpMutexAttributes, LPCWSTR lpName, DWORD dwFlags,
++							 DWORD dwDesiredAccess) {
++	HOST_CONTEXT_GUARD();
++	(void)dwDesiredAccess;
++	constexpr DWORD CREATE_MUTEX_INITIAL_OWNER = 0x00000001;
++	return CreateMutexW(lpMutexAttributes, (dwFlags & CREATE_MUTEX_INITIAL_OWNER) != 0, lpName);
++}
++
+ BOOL WINAPI ReleaseMutex(HANDLE hMutex) {
+ 	HOST_CONTEXT_GUARD();
+ 	DEBUG_LOG("ReleaseMutex(%p)\n", hMutex);
+@@ -613,6 +639,16 @@ HANDLE WINAPI CreateEventA(LPSECURITY_ATTRIBUTES lpEventAttributes, BOOL bManual
+ 						lpName ? reinterpret_cast<LPCWSTR>(wideName.data()) : nullptr);
+ }
+ 
++HANDLE WINAPI CreateEventExW(LPSECURITY_ATTRIBUTES lpEventAttributes, LPCWSTR lpName, DWORD dwFlags,
++							 DWORD dwDesiredAccess) {
++	HOST_CONTEXT_GUARD();
++	(void)dwDesiredAccess;
++	constexpr DWORD CREATE_EVENT_MANUAL_RESET = 0x00000001;
++	constexpr DWORD CREATE_EVENT_INITIAL_SET = 0x00000002;
++	return CreateEventW(lpEventAttributes, (dwFlags & CREATE_EVENT_MANUAL_RESET) != 0,
++						(dwFlags & CREATE_EVENT_INITIAL_SET) != 0, lpName);
++}
++
+ HANDLE WINAPI CreateSemaphoreW(LPSECURITY_ATTRIBUTES lpSemaphoreAttributes, LONG lInitialCount, LONG lMaximumCount,
+ 							   LPCWSTR lpName) {
+ 	HOST_CONTEXT_GUARD();
+@@ -650,6 +686,30 @@ HANDLE WINAPI CreateSemaphoreA(LPSECURITY_ATTRIBUTES lpSemaphoreAttributes, LONG
+ 							lpName ? reinterpret_cast<LPCWSTR>(wideName.data()) : nullptr);
+ }
+ 
++HANDLE WINAPI CreateSemaphoreExW(LPSECURITY_ATTRIBUTES lpSemaphoreAttributes, LONG lInitialCount, LONG lMaximumCount,
++								 LPCWSTR lpName, DWORD dwFlags, DWORD dwDesiredAccess) {
++	HOST_CONTEXT_GUARD();
++	(void)dwFlags;
++	(void)dwDesiredAccess;
++	return CreateSemaphoreW(lpSemaphoreAttributes, lInitialCount, lMaximumCount, lpName);
++}
++
++HANDLE WINAPI OpenSemaphoreW(DWORD dwDesiredAccess, BOOL bInheritHandle, LPCWSTR lpName) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("OpenSemaphoreW(0x%x, %d, %s)\n", dwDesiredAccess, static_cast<int>(bInheritHandle),
++			  wideStringToString(lpName).c_str());
++	if (!lpName) {
++		setLastError(ERROR_INVALID_PARAMETER);
++		return NO_HANDLE;
++	}
++	auto sem = wibo::g_namespace.getAs<SemaphoreObject>(makeU16String(lpName));
++	if (!sem) {
++		setLastError(ERROR_FILE_NOT_FOUND);
++		return NO_HANDLE;
++	}
++	return wibo::handles().alloc(std::move(sem), dwDesiredAccess, bInheritHandle ? HANDLE_FLAG_INHERIT : 0);
++}
++
+ BOOL WINAPI ReleaseSemaphore(HANDLE hSemaphore, LONG lReleaseCount, PLONG lpPreviousCount) {
+ 	HOST_CONTEXT_GUARD();
+ 	DEBUG_LOG("ReleaseSemaphore(%p, %ld, %p)\n", hSemaphore, lReleaseCount, lpPreviousCount);
+@@ -1472,4 +1532,102 @@ BOOLEAN WINAPI TryAcquireSRWLockShared(PSRWLOCK SRWLock) {
+ 	return FALSE;
+ }
+ 
++void WINAPI InitializeConditionVariable(PCONDITION_VARIABLE ConditionVariable) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("InitializeConditionVariable(%p)\n", ConditionVariable);
++	if (ConditionVariable) {
++		ConditionVariable->Ptr = GUEST_NULL;
++	}
++}
++
++BOOL WINAPI SleepConditionVariableCS(PCONDITION_VARIABLE ConditionVariable, PCRITICAL_SECTION CriticalSection,
++									 DWORD dwMilliseconds) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("SleepConditionVariableCS(%p, %p, %u)\n", ConditionVariable, CriticalSection, dwMilliseconds);
++	if (!ConditionVariable || !CriticalSection) {
++		setLastError(ERROR_INVALID_PARAMETER);
++		return FALSE;
++	}
++	auto state = getCondVarState(ConditionVariable);
++	std::unique_lock<std::mutex> lock(state->mutex);
++	LeaveCriticalSection(CriticalSection);
++	bool signaled = true;
++	if (dwMilliseconds == INFINITE) {
++		state->cv.wait(lock, [&]() { return state->generation != 0; });
++	} else {
++		signaled = state->cv.wait_for(lock, std::chrono::milliseconds(dwMilliseconds),
++									  [&]() { return state->generation != 0; });
++	}
++	state->generation = 0;
++	lock.unlock();
++	EnterCriticalSection(CriticalSection);
++	if (!signaled) {
++		setLastError(ERROR_TIMEOUT);
++		return FALSE;
++	}
++	return TRUE;
++}
++
++BOOL WINAPI SleepConditionVariableSRW(PCONDITION_VARIABLE ConditionVariable, PSRWLOCK SRWLock, DWORD dwMilliseconds,
++									  ULONG Flags) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("SleepConditionVariableSRW(%p, %p, %u, 0x%x)\n", ConditionVariable, SRWLock, dwMilliseconds, Flags);
++	if (!ConditionVariable || !SRWLock) {
++		setLastError(ERROR_INVALID_PARAMETER);
++		return FALSE;
++	}
++	constexpr ULONG CONDITION_VARIABLE_LOCKMODE_SHARED = 0x1;
++	bool shared = (Flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0;
++	auto state = getCondVarState(ConditionVariable);
++	std::unique_lock<std::mutex> lock(state->mutex);
++	if (shared) {
++		ReleaseSRWLockShared(SRWLock);
++	} else {
++		ReleaseSRWLockExclusive(SRWLock);
++	}
++	bool signaled = true;
++	if (dwMilliseconds == INFINITE) {
++		state->cv.wait(lock, [&]() { return state->generation != 0; });
++	} else {
++		signaled = state->cv.wait_for(lock, std::chrono::milliseconds(dwMilliseconds),
++									  [&]() { return state->generation != 0; });
++	}
++	state->generation = 0;
++	lock.unlock();
++	if (shared) {
++		AcquireSRWLockShared(SRWLock);
++	} else {
++		AcquireSRWLockExclusive(SRWLock);
++	}
++	if (!signaled) {
++		setLastError(ERROR_TIMEOUT);
++		return FALSE;
++	}
++	return TRUE;
++}
++
++void WINAPI WakeConditionVariable(PCONDITION_VARIABLE ConditionVariable) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("WakeConditionVariable(%p)\n", ConditionVariable);
++	if (!ConditionVariable) {
++		return;
++	}
++	auto state = getCondVarState(ConditionVariable);
++	std::lock_guard<std::mutex> lock(state->mutex);
++	state->generation = 1;
++	state->cv.notify_one();
++}
++
++void WINAPI WakeAllConditionVariable(PCONDITION_VARIABLE ConditionVariable) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("WakeAllConditionVariable(%p)\n", ConditionVariable);
++	if (!ConditionVariable) {
++		return;
++	}
++	auto state = getCondVarState(ConditionVariable);
++	std::lock_guard<std::mutex> lock(state->mutex);
++	state->generation = 1;
++	state->cv.notify_all();
++}
++
+ } // namespace kernel32
+diff --git a/dll/kernel32/synchapi.h b/dll/kernel32/synchapi.h
+index 6257f66..52d1997 100644
+--- a/dll/kernel32/synchapi.h
++++ b/dll/kernel32/synchapi.h
+@@ -77,22 +77,36 @@ using PRTL_SRWLOCK = SRWLOCK *;
+ 
+ constexpr SRWLOCK SRWLOCK_INIT{GUEST_NULL};
+ 
++union CONDITION_VARIABLE {
++	GUEST_PTR Ptr;
++};
++using PCONDITION_VARIABLE = CONDITION_VARIABLE *;
++using LPCONDITION_VARIABLE = CONDITION_VARIABLE *;
++constexpr CONDITION_VARIABLE CONDITION_VARIABLE_INIT{GUEST_NULL};
++
+ namespace kernel32 {
+ 
+ void WINAPI Sleep(DWORD dwMilliseconds);
+ HANDLE WINAPI CreateMutexA(LPSECURITY_ATTRIBUTES lpMutexAttributes, BOOL bInitialOwner, LPCSTR lpName);
+ HANDLE WINAPI CreateMutexW(LPSECURITY_ATTRIBUTES lpMutexAttributes, BOOL bInitialOwner, LPCWSTR lpName);
++HANDLE WINAPI CreateMutexExW(LPSECURITY_ATTRIBUTES lpMutexAttributes, LPCWSTR lpName, DWORD dwFlags,
++							 DWORD dwDesiredAccess);
+ BOOL WINAPI ReleaseMutex(HANDLE hMutex);
++HANDLE WINAPI OpenSemaphoreW(DWORD dwDesiredAccess, BOOL bInheritHandle, LPCWSTR lpName);
+ HANDLE WINAPI CreateEventA(LPSECURITY_ATTRIBUTES lpEventAttributes, BOOL bManualReset, BOOL bInitialState,
+ 						   LPCSTR lpName);
+ HANDLE WINAPI CreateEventW(LPSECURITY_ATTRIBUTES lpEventAttributes, BOOL bManualReset, BOOL bInitialState,
+ 						   LPCWSTR lpName);
++HANDLE WINAPI CreateEventExW(LPSECURITY_ATTRIBUTES lpEventAttributes, LPCWSTR lpName, DWORD dwFlags,
++							 DWORD dwDesiredAccess);
+ BOOL WINAPI SetEvent(HANDLE hEvent);
+ BOOL WINAPI ResetEvent(HANDLE hEvent);
+ HANDLE WINAPI CreateSemaphoreA(LPSECURITY_ATTRIBUTES lpSemaphoreAttributes, LONG lInitialCount, LONG lMaximumCount,
+ 							   LPCSTR lpName);
+ HANDLE WINAPI CreateSemaphoreW(LPSECURITY_ATTRIBUTES lpSemaphoreAttributes, LONG lInitialCount, LONG lMaximumCount,
+ 							   LPCWSTR lpName);
++HANDLE WINAPI CreateSemaphoreExW(LPSECURITY_ATTRIBUTES lpSemaphoreAttributes, LONG lInitialCount, LONG lMaximumCount,
++								 LPCWSTR lpName, DWORD dwFlags, DWORD dwDesiredAccess);
+ BOOL WINAPI ReleaseSemaphore(HANDLE hSemaphore, LONG lReleaseCount, PLONG lpPreviousCount);
+ DWORD WINAPI WaitForSingleObject(HANDLE hHandle, DWORD dwMilliseconds);
+ DWORD WINAPI WaitForSingleObjectEx(HANDLE hHandle, DWORD dwMilliseconds, BOOL bAlertable);
+@@ -120,5 +134,12 @@ BOOLEAN WINAPI TryAcquireSRWLockShared(PSRWLOCK SRWLock);
+ BOOL WINAPI WaitOnAddress(volatile VOID *Address, PVOID CompareAddress, SIZE_T AddressSize, DWORD dwMilliseconds);
+ void WINAPI WakeByAddressSingle(PVOID Address);
+ void WINAPI WakeByAddressAll(PVOID Address);
++void WINAPI InitializeConditionVariable(PCONDITION_VARIABLE ConditionVariable);
++BOOL WINAPI SleepConditionVariableCS(PCONDITION_VARIABLE ConditionVariable, PCRITICAL_SECTION CriticalSection,
++									 DWORD dwMilliseconds);
++BOOL WINAPI SleepConditionVariableSRW(PCONDITION_VARIABLE ConditionVariable, PSRWLOCK SRWLock, DWORD dwMilliseconds,
++									  ULONG Flags);
++void WINAPI WakeConditionVariable(PCONDITION_VARIABLE ConditionVariable);
++void WINAPI WakeAllConditionVariable(PCONDITION_VARIABLE ConditionVariable);
+ 
+ } // namespace kernel32
+diff --git a/dll/kernel32/sysinfoapi.cpp b/dll/kernel32/sysinfoapi.cpp
+index cecfed4..09a3236 100644
+--- a/dll/kernel32/sysinfoapi.cpp
++++ b/dll/kernel32/sysinfoapi.cpp
+@@ -107,6 +107,47 @@ void WINAPI GetSystemInfo(LPSYSTEM_INFO lpSystemInfo) {
+ 	lpSystemInfo->dwAllocationGranularity = 0x10000;
+ }
+ 
++BOOL WINAPI GlobalMemoryStatusEx(LPMEMORYSTATUSEX lpBuffer) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("GlobalMemoryStatusEx(%p)\n", lpBuffer);
++	if (!lpBuffer || lpBuffer->dwLength < sizeof(MEMORYSTATUSEX)) {
++		setLastError(ERROR_INVALID_PARAMETER);
++		return FALSE;
++	}
++	long pageSize = sysconf(_SC_PAGESIZE);
++	if (pageSize <= 0) {
++		pageSize = 4096;
++	}
++	unsigned long long totalPages = 0;
++	unsigned long long availPages = 0;
++	long total = sysconf(_SC_PHYS_PAGES);
++	long avail = sysconf(_SC_AVPHYS_PAGES);
++	if (total > 0) {
++		totalPages = static_cast<unsigned long long>(total);
++	}
++	if (avail > 0) {
++		availPages = static_cast<unsigned long long>(avail);
++	}
++	unsigned long long totalBytes = totalPages * static_cast<unsigned long long>(pageSize);
++	unsigned long long availBytes = availPages * static_cast<unsigned long long>(pageSize);
++	lpBuffer->dwLength = sizeof(MEMORYSTATUSEX);
++	lpBuffer->dwMemoryLoad = totalBytes ? static_cast<DWORD>((totalBytes - availBytes) * 100 / totalBytes) : 0;
++	lpBuffer->ullTotalPhys = totalBytes;
++	lpBuffer->ullAvailPhys = availBytes;
++	lpBuffer->ullTotalPageFile = totalBytes;
++	lpBuffer->ullAvailPageFile = availBytes;
++	lpBuffer->ullTotalVirtual = 0x7FFEFFFFULL;
++	lpBuffer->ullAvailVirtual = availBytes;
++	lpBuffer->ullAvailExtendedVirtual = 0;
++	return TRUE;
++}
++
++void WINAPI GetNativeSystemInfo(LPSYSTEM_INFO lpSystemInfo) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("GetNativeSystemInfo(%p)\n", lpSystemInfo);
++	GetSystemInfo(lpSystemInfo);
++}
++
+ void WINAPI GetSystemTime(LPSYSTEMTIME lpSystemTime) {
+ 	HOST_CONTEXT_GUARD();
+ 	DEBUG_LOG("GetSystemTime(%p)\n", lpSystemTime);
+diff --git a/dll/kernel32/sysinfoapi.h b/dll/kernel32/sysinfoapi.h
+index 2d23888..59bbc64 100644
+--- a/dll/kernel32/sysinfoapi.h
++++ b/dll/kernel32/sysinfoapi.h
+@@ -24,6 +24,19 @@ struct SYSTEM_INFO {
+ 
+ using LPSYSTEM_INFO = SYSTEM_INFO *;
+ 
++struct MEMORYSTATUSEX {
++	DWORD dwLength;
++	DWORD dwMemoryLoad;
++	ULONGLONG ullTotalPhys;
++	ULONGLONG ullAvailPhys;
++	ULONGLONG ullTotalPageFile;
++	ULONGLONG ullAvailPageFile;
++	ULONGLONG ullTotalVirtual;
++	ULONGLONG ullAvailVirtual;
++	ULONGLONG ullAvailExtendedVirtual;
++};
++using LPMEMORYSTATUSEX = MEMORYSTATUSEX *;
++
+ struct OSVERSIONINFOA {
+ 	DWORD dwOSVersionInfoSize;
+ 	DWORD dwMajorVersion;
+@@ -69,6 +82,8 @@ using LPOSVERSIONINFOEXW = OSVERSIONINFOEXW *;
+ namespace kernel32 {
+ 
+ void WINAPI GetSystemInfo(LPSYSTEM_INFO lpSystemInfo);
++void WINAPI GetNativeSystemInfo(LPSYSTEM_INFO lpSystemInfo);
++BOOL WINAPI GlobalMemoryStatusEx(LPMEMORYSTATUSEX lpBuffer);
+ void WINAPI GetSystemTime(LPSYSTEMTIME lpSystemTime);
+ void WINAPI GetLocalTime(LPSYSTEMTIME lpSystemTime);
+ void WINAPI GetSystemTimeAsFileTime(LPFILETIME lpSystemTimeAsFileTime);
+diff --git a/dll/kernel32/winbase.cpp b/dll/kernel32/winbase.cpp
+index d781b14..be0740b 100644
+--- a/dll/kernel32/winbase.cpp
++++ b/dll/kernel32/winbase.cpp
+@@ -584,6 +584,12 @@ UINT WINAPI GetAtomNameW(ATOM nAtom, LPWSTR lpBuffer, int nSize) {
+ 	return written;
+ }
+ 
++BOOL WINAPI AreFileApisANSI() {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("AreFileApisANSI()\n");
++	return TRUE;
++}
++
+ UINT WINAPI SetHandleCount(UINT uNumber) {
+ 	HOST_CONTEXT_GUARD();
+ 	DEBUG_LOG("SetHandleCount(%u)\n", uNumber);
+diff --git a/dll/kernel32/winbase.h b/dll/kernel32/winbase.h
+index 5cc72b1..2af8a29 100644
+--- a/dll/kernel32/winbase.h
++++ b/dll/kernel32/winbase.h
+@@ -151,4 +151,6 @@ int WINAPI lstrcmpW(LPCWSTR lpString1, LPCWSTR lpString2);
+ int WINAPI lstrcmpiA(LPCSTR lpString1, LPCSTR lpString2);
+ int WINAPI lstrcmpiW(LPCWSTR lpString1, LPCWSTR lpString2);
+ 
++BOOL WINAPI AreFileApisANSI();
++
+ } // namespace kernel32
+diff --git a/dll/kernel32/winnls.cpp b/dll/kernel32/winnls.cpp
+index 64b23d4..0ae3adf 100644
+--- a/dll/kernel32/winnls.cpp
++++ b/dll/kernel32/winnls.cpp
+@@ -57,13 +57,13 @@ int compareStrings(const std::string &a, const std::string &b, DWORD dwCmpFlags)
+ std::string localeInfoString(int LCType) {
+ 	switch (LCType) {
+ 	case 4100: // LOCALE_IDEFAULTANSICODEPAGE
+-		return "28591";
++		return "1252";
+ 	case 4097: // LOCALE_SENGLANGUAGE
+-		return "Lang";
++		return "English";
+ 	case 4098: // LOCALE_SENGCOUNTRY
+-		return "Country";
++		return "United States";
+ 	case 0x1: // LOCALE_ILANGUAGE
+-		return "0001";
++		return "0409";
+ 	case 0x15: // LOCALE_SINTLSYMBOL
+ 		return "Currency";
+ 	case 0x14: // LOCALE_SCURRENCY
+@@ -93,8 +93,8 @@ namespace kernel32 {
+ 
+ UINT WINAPI GetACP() {
+ 	HOST_CONTEXT_GUARD();
+-	DEBUG_LOG("GetACP() -> %u\n", 28591);
+-	return 28591; // Latin1 (ISO/IEC 8859-1)
++	DEBUG_LOG("GetACP() -> %u\n", 1252);
++	return 1252;
+ }
+ 
+ LANGID WINAPI GetSystemDefaultLangID() {
+diff --git a/dll/kernel32/winnt.cpp b/dll/kernel32/winnt.cpp
+index 8b46fb0..994911f 100644
+--- a/dll/kernel32/winnt.cpp
++++ b/dll/kernel32/winnt.cpp
+@@ -5,10 +5,17 @@
+ 
+ namespace kernel32 {
+ 
+-void WINAPI RtlUnwind(PVOID TargetFrame, PVOID TargetIp, PEXCEPTION_RECORD ExceptionRecord, PVOID ReturnValue) {
++PVOID WINAPI RtlUnwind(PVOID TargetFrame, PVOID TargetIp, PEXCEPTION_RECORD ExceptionRecord, PVOID ReturnValue) {
+ 	HOST_CONTEXT_GUARD();
+ 	DEBUG_LOG("RtlUnwind(%p, %p, %p, %p)\n", TargetFrame, TargetIp, ExceptionRecord, ReturnValue);
+-	DEBUG_LOG("WARNING: Silently returning from RtlUnwind - exception handlers and clean up code may not be run\n");
++#ifdef __x86_64__
++	GUEST_PTR result = sehUnwind(static_cast<GUEST_PTR>(reinterpret_cast<uintptr_t>(TargetFrame)),
++								 static_cast<GUEST_PTR>(reinterpret_cast<uintptr_t>(TargetIp)), ExceptionRecord,
++								 static_cast<GUEST_PTR>(reinterpret_cast<uintptr_t>(ReturnValue)));
++	return reinterpret_cast<PVOID>(static_cast<uintptr_t>(result));
++#else
++	return ReturnValue;
++#endif
+ }
+ 
+ } // namespace kernel32
+diff --git a/dll/kernel32/winnt.h b/dll/kernel32/winnt.h
+index 32bd605..b21fefe 100644
+--- a/dll/kernel32/winnt.h
++++ b/dll/kernel32/winnt.h
+@@ -5,6 +5,6 @@
+ 
+ namespace kernel32 {
+ 
+-void WINAPI RtlUnwind(PVOID TargetFrame, PVOID TargetIp, PEXCEPTION_RECORD ExceptionRecord, PVOID ReturnValue);
++PVOID WINAPI RtlUnwind(PVOID TargetFrame, PVOID TargetIp, PEXCEPTION_RECORD ExceptionRecord, PVOID ReturnValue);
+ 
+ } // namespace kernel32
+diff --git a/dll/ntdll.cpp b/dll/ntdll.cpp
+index 47e1f0e..70f462a 100644
+--- a/dll/ntdll.cpp
++++ b/dll/ntdll.cpp
+@@ -7,6 +7,7 @@
+ #include "handles.h"
+ #include "heap.h"
+ #include "kernel32/fileapi.h"
++#include "kernel32/handleapi.h"
+ #include "kernel32/internal.h"
+ #include "kernel32/minwinbase.h"
+ #include "kernel32/processthreadsapi.h"
+@@ -23,7 +24,13 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
++#include <dirent.h>
++#include <map>
++#include <mutex>
+ #include <optional>
++#include <string>
++#include <vector>
+ 
+ namespace {
+ 
+@@ -55,9 +62,9 @@ struct RTL_OSVERSIONINFOEXW : RTL_OSVERSIONINFOW {
+ 
+ using PRTL_OSVERSIONINFOEXW = RTL_OSVERSIONINFOEXW *;
+ 
+-constexpr ULONG kOsMajorVersion = 6;
+-constexpr ULONG kOsMinorVersion = 2;
+-constexpr ULONG kOsBuildNumber = 0;
++constexpr ULONG kOsMajorVersion = 10;
++constexpr ULONG kOsMinorVersion = 0;
++constexpr ULONG kOsBuildNumber = 19041;
+ constexpr ULONG kOsPlatformId = 2;			// VER_PLATFORM_WIN32_NT
+ constexpr BYTE kProductTypeWorkstation = 1; // VER_NT_WORKSTATION
+ 
+@@ -183,6 +190,147 @@ std::string windowsImagePathFor(const ProcessHandleDetails &details) {
+ 	return {};
+ }
+ 
++struct FILE_DIRECTORY_INFORMATION_HEADER {
++	ULONG NextEntryOffset;
++	ULONG FileIndex;
++	LARGE_INTEGER CreationTime;
++	LARGE_INTEGER LastAccessTime;
++	LARGE_INTEGER LastWriteTime;
++	LARGE_INTEGER ChangeTime;
++	LARGE_INTEGER EndOfFile;
++	LARGE_INTEGER AllocationSize;
++	ULONG FileAttributes;
++	ULONG FileNameLength;
++	WCHAR FileName[1];
++};
++
++struct DirectoryEnumEntry {
++	std::u16string name;
++	struct stat st{};
++	bool statOk = false;
++};
++
++struct DirectoryEnumState {
++	std::vector<DirectoryEnumEntry> entries;
++	size_t index = 0;
++	std::u16string pattern;
++	bool initialized = false;
++};
++
++std::mutex g_directoryEnumMutex;
++std::map<HANDLE, DirectoryEnumState> g_directoryEnumStates;
++
++bool wildcardMatch(const std::u16string &pattern, const std::u16string &name) {
++	auto matches = [&](auto &&self, size_t pi, size_t ni) -> bool {
++		while (pi < pattern.size()) {
++			if (pattern[pi] == u'*') {
++				while (pi < pattern.size() && pattern[pi] == u'*') {
++					++pi;
++				}
++				if (pi == pattern.size()) {
++					return true;
++				}
++				for (size_t k = ni; k <= name.size(); ++k) {
++					if (self(self, pi, k)) {
++						return true;
++					}
++				}
++				return false;
++			}
++			if (ni >= name.size()) {
++				return false;
++			}
++			char16_t pc = pattern[pi];
++			char16_t nc = name[ni];
++			if (pc == u'?') {
++				++pi;
++				++ni;
++				continue;
++			}
++			if (pc >= u'A' && pc <= u'Z') {
++				pc = static_cast<char16_t>(pc - u'A' + u'a');
++			}
++			if (nc >= u'A' && nc <= u'Z') {
++				nc = static_cast<char16_t>(nc - u'A' + u'a');
++			}
++			if (pc != nc) {
++				return false;
++			}
++			++pi;
++			++ni;
++		}
++		return ni == name.size();
++	};
++	return matches(matches, 0, 0);
++}
++
++std::u16string unicodeStringToU16(GUEST_PTR pointer) {
++	if (!pointer) {
++		return {};
++	}
++	auto *us = fromGuestPtr<UNICODE_STRING>(pointer);
++	if (!us || !us->Buffer) {
++		return {};
++	}
++	const auto *buf = fromGuestPtr<WCHAR>(us->Buffer);
++	return std::u16string(buf, buf + us->Length / sizeof(WCHAR));
++}
++
++std::u16string patternFromFileName(PUNICODE_STRING fileName) {
++	if (!fileName) {
++		return {};
++	}
++	std::u16string pattern = unicodeStringToU16(fileName);
++	// Keep only the last path component.
++	size_t slash = pattern.find_last_of(u"\\/");
++	if (slash != std::u16string::npos) {
++		pattern.erase(0, slash + 1);
++	}
++	return pattern;
++}
++
++std::string narrowFromU16(const std::u16string &text) {
++	std::string out;
++	out.reserve(text.size());
++	for (char16_t ch : text) {
++		out.push_back(static_cast<char>(ch & 0xFF));
++	}
++	return out;
++}
++
++void initializeDirectoryEnum(DirectoryEnumState &state, const std::filesystem::path &dirPath,
++							 const std::u16string &pattern) {
++	state.entries.clear();
++	state.index = 0;
++	state.pattern = pattern;
++	state.initialized = true;
++	DIR *dir = opendir(dirPath.c_str());
++	if (!dir) {
++		return;
++	}
++	while (dirent *ent = readdir(dir)) {
++		const char *rawName = ent->d_name;
++		if (std::strcmp(rawName, ".") == 0 || std::strcmp(rawName, "..") == 0) {
++			continue;
++		}
++		auto wideName = stringToWideString(rawName);
++		std::u16string name(reinterpret_cast<const char16_t *>(wideName.data()));
++		if (!pattern.empty() && !wildcardMatch(pattern, name)) {
++			continue;
++		}
++		DirectoryEnumEntry entry;
++		entry.name = std::move(name);
++		std::filesystem::path fullPath = dirPath / rawName;
++		if (stat(fullPath.c_str(), &entry.st) == 0) {
++			entry.statOk = true;
++		}
++		state.entries.push_back(std::move(entry));
++	}
++	closedir(dir);
++	std::sort(state.entries.begin(), state.entries.end(),
++			  [](const DirectoryEnumEntry &a, const DirectoryEnumEntry &b) { return a.name < b.name; });
++}
++
+ } // namespace
+ 
+ namespace kernel32 {
+@@ -200,6 +348,194 @@ PVOID CDECL memset(PVOID dest, int ch, SIZE_T count) {
+ 	return std::memset(dest, ch, count);
+ }
+ 
++NTSTATUS WINAPI NtClose(HANDLE Handle) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("NtClose(%p)\n", Handle);
++	if (Handle == NO_HANDLE || reinterpret_cast<int32_t>(Handle) < 0) {
++		return STATUS_INVALID_HANDLE;
++	}
++	if (!kernel32::CloseHandle(Handle)) {
++		return STATUS_INVALID_HANDLE;
++	}
++	return STATUS_SUCCESS;
++}
++
++NTSTATUS WINAPI NtCreateFile(PHANDLE FileHandle, DWORD DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes,
++							 PIO_STATUS_BLOCK IoStatusBlock, PLARGE_INTEGER AllocationSize, ULONG FileAttributes,
++							 ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions, PVOID EaBuffer,
++							 ULONG EaLength) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("NtCreateFile(%p, 0x%x, %p, %p, %p, 0x%x, 0x%x, 0x%x, 0x%x, %p, %u)\n", FileHandle, DesiredAccess,
++			  ObjectAttributes, IoStatusBlock, AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
++			  CreateOptions, EaBuffer, EaLength);
++	(void)AllocationSize;
++	(void)FileAttributes;
++	(void)EaBuffer;
++	(void)EaLength;
++	if (!FileHandle || !ObjectAttributes || !IoStatusBlock) {
++		return STATUS_INVALID_PARAMETER;
++	}
++	*FileHandle = INVALID_HANDLE_VALUE;
++	IoStatusBlock->Status = STATUS_INVALID_PARAMETER;
++	IoStatusBlock->Information = 0;
++
++	if (!ObjectAttributes->ObjectName) {
++		return STATUS_INVALID_PARAMETER;
++	}
++	auto *unicode = fromGuestPtr<UNICODE_STRING>(ObjectAttributes->ObjectName);
++	if (!unicode || !unicode->Buffer) {
++		return STATUS_OBJECT_NAME_NOT_FOUND;
++	}
++	const auto *buffer = fromGuestPtr<WCHAR>(unicode->Buffer);
++	std::u16string path(buffer, buffer + unicode->Length / sizeof(WCHAR));
++	auto stripPrefix = [&](std::u16string_view prefix) {
++		if (path.size() >= prefix.size() && path.compare(0, prefix.size(), prefix) == 0) {
++			path.erase(0, prefix.size());
++			return true;
++		}
++		return false;
++	};
++	if (!stripPrefix(u"\\??\\")) {
++		stripPrefix(u"\\\\?\\");
++	}
++	path.push_back(0);
++
++	DWORD creationDisposition = OPEN_EXISTING;
++	switch (CreateDisposition) {
++	case 0: // FILE_SUPERSEDE
++		creationDisposition = CREATE_ALWAYS;
++		break;
++	case 1: // FILE_OPEN
++		creationDisposition = OPEN_EXISTING;
++		break;
++	case 2: // FILE_CREATE
++		creationDisposition = CREATE_NEW;
++		break;
++	case 3: // FILE_OPEN_IF
++		creationDisposition = OPEN_ALWAYS;
++		break;
++	case 4: // FILE_OVERWRITE
++		creationDisposition = TRUNCATE_EXISTING;
++		break;
++	case 5: // FILE_OVERWRITE_IF
++		creationDisposition = CREATE_ALWAYS;
++		break;
++	default:
++		return STATUS_INVALID_PARAMETER;
++	}
++
++	DWORD flagsAndAttributes = FILE_ATTRIBUTE_NORMAL;
++	constexpr ULONG kFileDirectoryFile = 0x00000001;
++	constexpr ULONG kFileNonDirectoryFile = 0x00000040;
++	constexpr ULONG kFileDeleteOnClose = 0x00001000;
++	constexpr ULONG kFileOpenForBackupIntent = 0x00004000;
++	if (CreateOptions & kFileDirectoryFile) {
++		flagsAndAttributes |= FILE_FLAG_BACKUP_SEMANTICS;
++	} else if (!(CreateOptions & kFileNonDirectoryFile)) {
++		flagsAndAttributes |= FILE_FLAG_BACKUP_SEMANTICS;
++	}
++	if (CreateOptions & kFileDeleteOnClose) {
++		flagsAndAttributes |= FILE_FLAG_DELETE_ON_CLOSE;
++	}
++	if (CreateOptions & kFileOpenForBackupIntent) {
++		flagsAndAttributes |= FILE_FLAG_BACKUP_SEMANTICS;
++	}
++
++	HANDLE handle = kernel32::CreateFileW(reinterpret_cast<LPCWSTR>(path.data()), DesiredAccess,
++										  ShareAccess & (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
++										  nullptr, creationDisposition, flagsAndAttributes, NO_HANDLE);
++	if (handle == INVALID_HANDLE_VALUE) {
++		NTSTATUS status = wibo::statusFromWinError(kernel32::getLastError());
++		IoStatusBlock->Status = status;
++		DEBUG_LOG("  -> 0x%x\n", status);
++		return status;
++	}
++	*FileHandle = handle;
++	IoStatusBlock->Status = STATUS_SUCCESS;
++	IoStatusBlock->Information = 1;
++	DEBUG_LOG("  -> handle %p\n", handle);
++	return STATUS_SUCCESS;
++}
++
++NTSTATUS WINAPI NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
++									 PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length,
++									 FILE_INFORMATION_CLASS FileInformationClass, BOOLEAN ReturnSingleEntry,
++									 PUNICODE_STRING FileName, BOOLEAN RestartScan) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("NtQueryDirectoryFile(%p, %p, %p, %p, %p, %p, %u, %d, %d, %x, %d)\n", FileHandle, Event, ApcRoutine,
++			  ApcContext, IoStatusBlock, FileInformation, Length, FileInformationClass, ReturnSingleEntry, FileName,
++			  RestartScan);
++	(void)Event;
++	(void)ApcRoutine;
++	(void)ApcContext;
++	if (!IoStatusBlock) {
++		return STATUS_INVALID_PARAMETER;
++	}
++	IoStatusBlock->Status = STATUS_INVALID_PARAMETER;
++	IoStatusBlock->Information = 0;
++	if (!FileInformation || Length == 0) {
++		return STATUS_INVALID_PARAMETER;
++	}
++	auto dirObj = wibo::handles().getAs<kernel32::DirectoryObject>(FileHandle);
++	if (!dirObj || !dirObj->valid()) {
++		IoStatusBlock->Status = STATUS_INVALID_HANDLE;
++		return STATUS_INVALID_HANDLE;
++	}
++	std::u16string pattern = FileName ? patternFromFileName(FileName) : std::u16string();
++	std::lock_guard lock(g_directoryEnumMutex);
++	auto &state = g_directoryEnumStates[FileHandle];
++	if (!state.initialized || RestartScan || (!pattern.empty() && pattern != state.pattern)) {
++		initializeDirectoryEnum(state, dirObj->canonicalPath, pattern);
++	} else if (state.pattern.empty() && !pattern.empty()) {
++		initializeDirectoryEnum(state, dirObj->canonicalPath, pattern);
++	}
++	if (state.index >= state.entries.size()) {
++		IoStatusBlock->Status = STATUS_NO_MORE_FILES;
++		return STATUS_NO_MORE_FILES;
++	}
++	size_t used = 0;
++	bool first = true;
++	while (state.index < state.entries.size()) {
++		const auto &entry = state.entries[state.index];
++		size_t nameBytes = entry.name.size() * sizeof(WCHAR);
++		size_t entrySize = offsetof(FILE_DIRECTORY_INFORMATION_HEADER, FileName) + nameBytes;
++		entrySize = (entrySize + 7) & ~static_cast<size_t>(7);
++		if (used + entrySize > Length) {
++			if (first) {
++				IoStatusBlock->Status = STATUS_INFO_LENGTH_MISMATCH;
++				return STATUS_INFO_LENGTH_MISMATCH;
++			}
++			break;
++		}
++		auto *info = reinterpret_cast<FILE_DIRECTORY_INFORMATION_HEADER *>(
++			static_cast<uint8_t *>(FileInformation) + used);
++		std::memset(info, 0, entrySize);
++		info->FileIndex = static_cast<ULONG>(state.index);
++		if (entry.statOk) {
++			info->CreationTime.QuadPart = timespecToFileTime(changeTimespec(entry.st));
++			info->LastAccessTime.QuadPart = timespecToFileTime(accessTimespec(entry.st));
++			info->LastWriteTime.QuadPart = timespecToFileTime(modifyTimespec(entry.st));
++			info->ChangeTime = info->LastWriteTime;
++			info->EndOfFile.QuadPart = S_ISDIR(entry.st.st_mode) ? 0 : entry.st.st_size;
++			info->AllocationSize.QuadPart = entry.st.st_blocks * 512;
++			info->FileAttributes = buildFileAttributes(entry.st);
++		} else {
++			info->FileAttributes = FILE_ATTRIBUTE_NORMAL;
++		}
++		info->FileNameLength = static_cast<ULONG>(nameBytes);
++		std::memcpy(info->FileName, entry.name.data(), nameBytes);
++		used += entrySize;
++		++state.index;
++		if (ReturnSingleEntry) {
++			break;
++		}
++		first = false;
++	}
++	IoStatusBlock->Status = STATUS_SUCCESS;
++	IoStatusBlock->Information = used;
++	return STATUS_SUCCESS;
++}
++
+ NTSTATUS WINAPI NtReadFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
+ 						   PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length, PLARGE_INTEGER ByteOffset,
+ 						   PULONG Key) {
+@@ -834,6 +1170,39 @@ NTSTATUS WINAPI NtQueryInformationProcess(HANDLE ProcessHandle, PROCESSINFOCLASS
+ 	}
+ }
+ 
++BOOLEAN WINAPI RtlCreateUnicodeString(PUNICODE_STRING DestinationString, LPCWSTR SourceString) {
++	DEBUG_LOG("RtlCreateUnicodeString(%x, %p)\n", DestinationString, SourceString);
++	if (!DestinationString || !SourceString) {
++		return FALSE;
++	}
++	auto *dest = fromGuestPtr<UNICODE_STRING>(DestinationString);
++	size_t len = wstrlen(SourceString);
++	size_t bytes = (len + 1) * sizeof(WCHAR);
++	auto *buffer = static_cast<WCHAR *>(wibo::heap::guestMalloc(bytes));
++	if (!buffer) {
++		return FALSE;
++	}
++	std::memcpy(buffer, SourceString, (len + 1) * sizeof(WCHAR));
++	dest->Length = static_cast<USHORT>(len * sizeof(WCHAR));
++	dest->MaximumLength = static_cast<USHORT>(bytes);
++	dest->Buffer = toGuestPtr(buffer);
++	return TRUE;
++}
++
++VOID WINAPI RtlFreeUnicodeString(PUNICODE_STRING UnicodeString) {
++	DEBUG_LOG("RtlFreeUnicodeString(%x)\n", UnicodeString);
++	if (!UnicodeString) {
++		return;
++	}
++	auto *str = fromGuestPtr<UNICODE_STRING>(UnicodeString);
++	if (str->Buffer) {
++		wibo::heap::guestFree(fromGuestPtr<void>(str->Buffer));
++	}
++	str->Length = 0;
++	str->MaximumLength = 0;
++	str->Buffer = GUEST_NULL;
++}
++
+ NTSTATUS WINAPI LdrAddRefDll(ULONG Flags, HMODULE Module) {
+ 	DEBUG_LOG("STUB: LdrAddRefDll(%x, %p)\n", Flags, Module);
+ 	(void)Flags;
+diff --git a/dll/ntdll.h b/dll/ntdll.h
+index 86fbe60..9ae7539 100644
+--- a/dll/ntdll.h
++++ b/dll/ntdll.h
+@@ -29,9 +29,24 @@ struct RTL_OSVERSIONINFOW {
+ 
+ using PRTL_OSVERSIONINFOW = RTL_OSVERSIONINFOW *;
+ 
++struct OBJECT_ATTRIBUTES {
++	ULONG Length;
++	HANDLE RootDirectory;
++	PUNICODE_STRING ObjectName;
++	ULONG Attributes;
++	PVOID SecurityDescriptor;
++	PVOID SecurityQualityOfService;
++};
++using POBJECT_ATTRIBUTES = OBJECT_ATTRIBUTES *;
++
+ namespace ntdll {
+ 
+ PVOID CDECL memset(PVOID dest, int ch, SIZE_T count);
++NTSTATUS WINAPI NtClose(HANDLE Handle);
++NTSTATUS WINAPI NtCreateFile(PHANDLE FileHandle, DWORD DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes,
++							 PIO_STATUS_BLOCK IoStatusBlock, PLARGE_INTEGER AllocationSize, ULONG FileAttributes,
++							 ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions, PVOID EaBuffer,
++							 ULONG EaLength);
+ NTSTATUS WINAPI NtReadFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
+ 						   PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length, PLARGE_INTEGER ByteOffset,
+ 						   PULONG Key);
+@@ -44,6 +59,10 @@ NTSTATUS WINAPI NtProtectVirtualMemory(HANDLE ProcessHandle, guest_ptr<> *BaseAd
+ 									   ULONG NewAccessProtection, PULONG OldAccessProtection);
+ NTSTATUS WINAPI NtQueryInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation,
+ 									   ULONG Length, FILE_INFORMATION_CLASS FileInformationClass);
++NTSTATUS WINAPI NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
++									 PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length,
++									 FILE_INFORMATION_CLASS FileInformationClass, BOOLEAN ReturnSingleEntry,
++									 PUNICODE_STRING FileName, BOOLEAN RestartScan);
+ NTSTATUS WINAPI NtQuerySystemTime(PLARGE_INTEGER SystemTime);
+ BOOLEAN WINAPI RtlTimeToSecondsSince1970(PLARGE_INTEGER Time, PULONG ElapsedSeconds);
+ VOID WINAPI RtlInitializeBitMap(PRTL_BITMAP BitMapHeader, PULONG BitMapBuffer, ULONG SizeOfBitMap);
+@@ -55,5 +74,7 @@ NTSTATUS WINAPI NtQueryInformationProcess(HANDLE ProcessHandle, PROCESSINFOCLASS
+ 										  PVOID ProcessInformation, ULONG ProcessInformationLength,
+ 										  PULONG ReturnLength);
+ NTSTATUS WINAPI LdrAddRefDll(ULONG Flags, HMODULE Module);
++BOOLEAN WINAPI RtlCreateUnicodeString(PUNICODE_STRING DestinationString, LPCWSTR SourceString);
++VOID WINAPI RtlFreeUnicodeString(PUNICODE_STRING UnicodeString);
+ 
+ } // namespace ntdll
+diff --git a/dll/ole32.cpp b/dll/ole32.cpp
+index fe24fd6..aba2309 100644
+--- a/dll/ole32.cpp
++++ b/dll/ole32.cpp
+@@ -5,12 +5,63 @@
+ #include "errors.h"
+ #include "modules.h"
+ 
++#include <cstdio>
+ #include <cstring>
++#include <string>
++#include <vector>
++#include <sys/random.h>
++#include "heap.h"
++#include "strutil.h"
++#include "ole32_trampolines.h"
+ 
+ namespace {
+ constexpr HRESULT E_INVALIDARG = static_cast<HRESULT>(0x80070057);
+ constexpr HRESULT CO_E_CLASSSTRING = static_cast<HRESULT>(0x800401F3);
+ constexpr GUID kGuidNull = {0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}};
++constexpr GUID kClsidMultiLanguage = {0x275c23e2, 0x3747, 0x11d0, {0x9f, 0xea, 0x00, 0xaa, 0x00, 0x3f, 0x86, 0x46}};
++constexpr GUID kIidMultiLanguage = {0x275c23e1, 0x3747, 0x11d0, {0x9f, 0xea, 0x00, 0xaa, 0x00, 0x3f, 0x86, 0x46}};
++constexpr GUID kIidMultiLanguage2 = {0xdccfc164, 0x2b38, 0x11d2, {0xb7, 0xec, 0x00, 0xc0, 0x4f, 0x8f, 0x5d, 0x9a}};
++constexpr GUID kIidUnknown = {0, 0, 0, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
++
++bool guidEquals(const GUID &a, const GUID &b) {
++	return a.Data1 == b.Data1 && a.Data2 == b.Data2 && a.Data3 == b.Data3 &&
++		   std::memcmp(a.Data4, b.Data4, sizeof(a.Data4)) == 0;
++}
++
++struct MIMECSETINFO {
++	UINT uiCodePage;
++	UINT uiInternetEncoding;
++	WCHAR wszCharset[50];
++};
++
++struct MultiLanguageObject {
++	GUEST_PTR vtable;
++};
++
++GUEST_PTR createMultiLanguageObject() {
++	auto *object = static_cast<GUEST_PTR *>(wibo::heap::guestMalloc(sizeof(MultiLanguageObject)));
++	auto *vtable = static_cast<GUEST_PTR *>(wibo::heap::guestMalloc(sizeof(GUEST_PTR) * 30));
++	if (!object || !vtable) {
++		return GUEST_NULL;
++	}
++	for (int i = 0; i < 30; ++i) {
++		vtable[i] = toGuestPtr(reinterpret_cast<void *>(&thunk_ole32_MLang_Unsupported));
++	}
++	vtable[0] = toGuestPtr(reinterpret_cast<void *>(&thunk_ole32_MLang_QueryInterface));
++	vtable[1] = toGuestPtr(reinterpret_cast<void *>(&thunk_ole32_MLang_AddRef));
++	vtable[2] = toGuestPtr(reinterpret_cast<void *>(&thunk_ole32_MLang_Release));
++	vtable[7] = toGuestPtr(reinterpret_cast<void *>(&thunk_ole32_MLang_GetCharsetInfo));
++	object[0] = toGuestPtr(vtable);
++	return toGuestPtr(object);
++}
++
++void copyCharsetName(WCHAR *destination, const std::string &name) {
++	size_t count = std::min(name.size(), static_cast<size_t>(49));
++	for (size_t i = 0; i < count; ++i) {
++		destination[i] = static_cast<WCHAR>(static_cast<unsigned char>(name[i]));
++	}
++	destination[count] = 0;
++}
+ 
+ bool hexDigitValue(uint16_t codeUnit, uint8_t &value) {
+ 	if (codeUnit >= '0' && codeUnit <= '9') {
+@@ -111,6 +162,142 @@ HRESULT parseGuidString(const uint16_t *first, const uint16_t *last, GUID &out)
+ 
+ namespace ole32 {
+ 
++HRESULT WINAPI CoCreateGuid(GUID *pguid) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("CoCreateGuid(%p)\n", pguid);
++	if (!pguid) {
++		return E_INVALIDARG;
++	}
++	uint8_t bytes[16]{};
++#ifdef __APPLE__
++	arc4random_buf(bytes, sizeof(bytes));
++#else
++	ssize_t got = getrandom(bytes, sizeof(bytes), 0);
++	if (got != static_cast<ssize_t>(sizeof(bytes))) {
++		return 0x80004005; // E_FAIL
++	}
++#endif
++	std::memcpy(pguid, bytes, sizeof(bytes));
++	pguid->Data1 = 0;
++	std::memcpy(&pguid->Data1, bytes, 4);
++	std::memcpy(&pguid->Data2, bytes + 4, 2);
++	std::memcpy(&pguid->Data3, bytes + 6, 2);
++	pguid->Data3 = static_cast<WORD>((pguid->Data3 & 0x0FFF) | 0x4000);
++	pguid->Data4[0] = static_cast<BYTE>((bytes[8] & 0x3F) | 0x80);
++	for (int i = 1; i < 8; ++i) {
++		pguid->Data4[i] = bytes[8 + i];
++	}
++	return S_OK;
++}
++
++int WINAPI StringFromGUID2(const GUID *rguid, LPWSTR lpsz, int cchMax) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("StringFromGUID2(%p, %p, %d)\n", rguid, lpsz, cchMax);
++	if (!rguid || !lpsz || cchMax <= 0) {
++		return 0;
++	}
++	char text[40];
++	std::snprintf(text, sizeof(text), "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", rguid->Data1,
++				  rguid->Data2, rguid->Data3, rguid->Data4[0], rguid->Data4[1], rguid->Data4[2], rguid->Data4[3],
++				  rguid->Data4[4], rguid->Data4[5], rguid->Data4[6], rguid->Data4[7]);
++	const int length = static_cast<int>(std::strlen(text)) + 1;
++	if (cchMax < length) {
++		return 0;
++	}
++	for (int i = 0; i < length; ++i) {
++		lpsz[i] = static_cast<WCHAR>(static_cast<unsigned char>(text[i]));
++	}
++	return length;
++}
++
++HRESULT WINAPI MLang_QueryInterface(GUEST_PTR self, const GUID *riid, GUEST_PTR *ppv) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("MLang_QueryInterface(%x, %p, %p)\n", self, riid, ppv);
++	if (!riid || !ppv) {
++		return E_INVALIDARG;
++	}
++	if (guidEquals(*riid, kIidUnknown) || guidEquals(*riid, kIidMultiLanguage) ||
++		guidEquals(*riid, kIidMultiLanguage2)) {
++		*ppv = self;
++		return S_OK;
++	}
++	*ppv = GUEST_NULL;
++	return 0x80004002; // E_NOINTERFACE
++}
++
++ULONG WINAPI MLang_AddRef(GUEST_PTR self) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("MLang_AddRef(%x)\n", self);
++	return 1;
++}
++
++ULONG WINAPI MLang_Release(GUEST_PTR self) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("MLang_Release(%x)\n", self);
++	return 0;
++}
++
++HRESULT WINAPI MLang_GetCharsetInfo(GUEST_PTR self, LPCWSTR charset, void *pCharsetInfo) {
++	HOST_CONTEXT_GUARD();
++	(void)self;
++	if (!charset || !pCharsetInfo) {
++		return E_INVALIDARG;
++	}
++	std::string name = wideStringToString(charset);
++	std::string lower = stringToLower(name);
++	auto *info = static_cast<MIMECSETINFO *>(pCharsetInfo);
++	std::memset(info, 0, sizeof(*info));
++	struct CharsetEntry {
++		const char *name;
++		UINT codePage;
++		const char *canonical;
++	};
++	static const CharsetEntry entries[] = {
++		{"utf-8", 65001, "utf-8"},
++		{"utf8", 65001, "utf-8"},
++		{"unicode-1-1-utf-8", 65001, "utf-8"},
++		{"utf-16", 1200, "utf-16"},
++		{"utf-16le", 1200, "utf-16"},
++		{"unicode", 1200, "utf-16"},
++		{"utf-16be", 1201, "utf-16be"},
++		{"us-ascii", 20127, "us-ascii"},
++		{"ascii", 20127, "us-ascii"},
++		{"iso-8859-1", 28591, "iso-8859-1"},
++		{"latin1", 28591, "iso-8859-1"},
++		{"windows-1252", 1252, "windows-1252"},
++		{"cp1252", 1252, "windows-1252"},
++		{"ks_c_5601-1987", 949, "ks_c_5601-1987"},
++		{"euc-kr", 949, "euc-kr"},
++		{"cp949", 949, "euc-kr"},
++		{"shift_jis", 932, "shift_jis"},
++		{"shift-jis", 932, "shift_jis"},
++		{"sjis", 932, "shift_jis"},
++		{"cp932", 932, "shift_jis"},
++		{"gb2312", 936, "gb2312"},
++		{"gbk", 936, "gb2312"},
++		{"cp936", 936, "gb2312"},
++		{"big5", 950, "big5"},
++		{"cp950", 950, "big5"},
++	};
++	for (const auto &entry : entries) {
++		if (lower == entry.name) {
++			info->uiCodePage = entry.codePage;
++			info->uiInternetEncoding = entry.codePage;
++			copyCharsetName(info->wszCharset, entry.canonical);
++			DEBUG_LOG("MLang_GetCharsetInfo(%s) -> %u\n", name.c_str(), entry.codePage);
++			return S_OK;
++		}
++	}
++	DEBUG_LOG("MLang_GetCharsetInfo(%s) -> E_FAIL\n", name.c_str());
++	return 0x80004005; // E_FAIL
++}
++
++HRESULT WINAPI MLang_Unsupported(GUEST_PTR self) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("MLang_Unsupported(%x)\n", self);
++	return 0x80004001; // E_NOTIMPL
++}
++
+ HRESULT WINAPI CoInitialize(LPVOID pvReserved) {
+ 	HOST_CONTEXT_GUARD();
+ 	DEBUG_LOG("STUB: CoInitialize(%p)\n", pvReserved);
+@@ -118,12 +305,25 @@ HRESULT WINAPI CoInitialize(LPVOID pvReserved) {
+ 	return 0; // S_OK
+ }
+ 
++void WINAPI CoUninitialize() {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("STUB: CoUninitialize()\n");
++}
++
+ HRESULT WINAPI CoCreateInstance(const GUID *rclsid, LPVOID pUnkOuter, DWORD dwClsContext, const GUID *riid,
+ 								GUEST_PTR *ppv) {
+ 	HOST_CONTEXT_GUARD();
+-	DEBUG_LOG("STUB: CoCreateInstance(0x%x, %p, %d, 0x%x, %p)\n", rclsid->Data1, pUnkOuter, dwClsContext, riid->Data1,
+-			  *ppv);
++	DEBUG_LOG("STUB: CoCreateInstance({%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}, %p, %d, {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}, %p)\n", rclsid->Data1, rclsid->Data2, rclsid->Data3, rclsid->Data4[0], rclsid->Data4[1], rclsid->Data4[2], rclsid->Data4[3], rclsid->Data4[4], rclsid->Data4[5], rclsid->Data4[6], rclsid->Data4[7], pUnkOuter, dwClsContext, riid->Data1, riid->Data2, riid->Data3, riid->Data4[0], riid->Data4[1], riid->Data4[2], riid->Data4[3], riid->Data4[4], riid->Data4[5], riid->Data4[6], riid->Data4[7], *ppv);
+ 	*ppv = 0;
++	if (guidEquals(*rclsid, kClsidMultiLanguage)) {
++		GUEST_PTR object = createMultiLanguageObject();
++		if (!object) {
++			return 0x8007000E; // E_OUTOFMEMORY
++		}
++		*ppv = object;
++		DEBUG_LOG("CoCreateInstance: created CMultiLanguage at %x\n", object);
++		return S_OK;
++	}
+ 	// E_POINTER is returned when ppv is NULL, which isn't true here, but returning 1 results
+ 	// in a segfault with mwcceppc.exe when it's told to include directories that don't exist
+ 	return 0x80004003; // E_POINTER
+@@ -156,7 +356,6 @@ HRESULT WINAPI CLSIDFromString(LPCWSTR lpsz, GUID *pclsid) {
+ 
+ } // namespace ole32
+ 
+-#include "ole32_trampolines.h"
+ 
+ extern const wibo::ModuleStub lib_ole32 = {
+ 	(const char *[]){
+diff --git a/dll/ole32.h b/dll/ole32.h
+index 1171136..e62bbfb 100644
+--- a/dll/ole32.h
++++ b/dll/ole32.h
+@@ -5,7 +5,15 @@
+ namespace ole32 {
+ 
+ HRESULT WINAPI CoInitialize(LPVOID pvReserved);
++void WINAPI CoUninitialize();
+ HRESULT WINAPI CoCreateInstance(const GUID *rclsid, LPVOID pUnkOuter, DWORD dwClsContext, const GUID *riid, GUEST_PTR *ppv);
+ HRESULT WINAPI CLSIDFromString(LPCWSTR lpsz, GUID *pclsid);
++HRESULT WINAPI CoCreateGuid(GUID *pguid);
++int WINAPI StringFromGUID2(const GUID *rguid, LPWSTR lpsz, int cchMax);
++HRESULT WINAPI MLang_QueryInterface(GUEST_PTR self, const GUID *riid, GUEST_PTR *ppv);
++ULONG WINAPI MLang_AddRef(GUEST_PTR self);
++ULONG WINAPI MLang_Release(GUEST_PTR self);
++HRESULT WINAPI MLang_GetCharsetInfo(GUEST_PTR self, LPCWSTR charset, void *pCharsetInfo);
++HRESULT WINAPI MLang_Unsupported(GUEST_PTR self);
+ 
+ } // namespace ole32
+diff --git a/dll/oleaut32.cpp b/dll/oleaut32.cpp
+index 7b0e339..f7ebd24 100644
+--- a/dll/oleaut32.cpp
++++ b/dll/oleaut32.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "common.h"
+ #include "context.h"
++#include "errors.h"
+ #include "heap.h"
+ #include "modules.h"
+ 
+@@ -30,6 +31,25 @@ GUEST_PTR WINAPI SysAllocString(LPCWSTR psz) {
+ 	return toGuestPtr(block + 4);
+ }
+ 
++GUEST_PTR WINAPI SysAllocStringLen(LPCWSTR psz, UINT len) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("SysAllocStringLen(%p, %u)\n", psz, len);
++	auto *block = static_cast<uint8_t *>(wibo::heap::guestMalloc(4 + (static_cast<size_t>(len) + 1) * sizeof(uint16_t)));
++	if (!block) {
++		return GUEST_NULL;
++	}
++	uint32_t bytes = len * sizeof(uint16_t);
++	std::memcpy(block, &bytes, 4);
++	auto *dest = reinterpret_cast<uint16_t *>(block + 4);
++	if (psz) {
++		std::memcpy(dest, psz, static_cast<size_t>(len) * sizeof(uint16_t));
++	} else {
++		std::memset(dest, 0, static_cast<size_t>(len) * sizeof(uint16_t));
++	}
++	dest[len] = 0;
++	return toGuestPtr(dest);
++}
++
+ void WINAPI SysFreeString(LPWSTR bstrString) {
+ 	HOST_CONTEXT_GUARD();
+ 	DEBUG_LOG("SysFreeString(%p)\n", bstrString);
+@@ -49,6 +69,15 @@ UINT WINAPI SysStringLen(LPCWSTR pbstr) {
+ 	return bytes / sizeof(uint16_t);
+ }
+ 
++HRESULT WINAPI VariantClear(VOID *pvarg) {
++	HOST_CONTEXT_GUARD();
++	DEBUG_LOG("VariantClear(%p)\n", pvarg);
++	if (pvarg) {
++		*static_cast<DWORD *>(pvarg) = 0;
++	}
++	return S_OK;
++}
++
+ } // namespace oleaut32
+ 
+ #include "oleaut32_trampolines.h"
+@@ -57,10 +86,14 @@ static void *resolveByOrdinal(uint16_t ordinal) {
+ 	switch (ordinal) {
+ 	case 2:
+ 		return (void *)thunk_oleaut32_SysAllocString;
++	case 4:
++		return (void *)thunk_oleaut32_SysAllocStringLen;
+ 	case 6:
+ 		return (void *)thunk_oleaut32_SysFreeString;
+ 	case 7:
+ 		return (void *)thunk_oleaut32_SysStringLen;
++	case 9:
++		return (void *)thunk_oleaut32_VariantClear;
+ 	}
+ 	return nullptr;
+ }
+diff --git a/dll/oleaut32.h b/dll/oleaut32.h
+index be1efca..9fc3533 100644
+--- a/dll/oleaut32.h
++++ b/dll/oleaut32.h
+@@ -5,7 +5,9 @@
+ namespace oleaut32 {
+ 
+ GUEST_PTR WINAPI SysAllocString(LPCWSTR psz);
++GUEST_PTR WINAPI SysAllocStringLen(LPCWSTR psz, UINT len);
+ void WINAPI SysFreeString(LPWSTR bstrString);
+ UINT WINAPI SysStringLen(LPCWSTR pbstr);
++HRESULT WINAPI VariantClear(VOID *pvarg);
+ 
+ } // namespace oleaut32
+diff --git a/src/errors.cpp b/src/errors.cpp
+index 4337902..62a3351 100644
+--- a/src/errors.cpp
++++ b/src/errors.cpp
+@@ -53,6 +53,17 @@ NTSTATUS statusFromWinError(DWORD error) {
+ 		return STATUS_INVALID_PARAMETER;
+ 	case ERROR_HANDLE_EOF:
+ 		return STATUS_END_OF_FILE;
++	case ERROR_FILE_NOT_FOUND:
++		return STATUS_OBJECT_NAME_NOT_FOUND;
++	case ERROR_PATH_NOT_FOUND:
++		return STATUS_OBJECT_PATH_NOT_FOUND;
++	case ERROR_ACCESS_DENIED:
++		return STATUS_ACCESS_DENIED;
++	case ERROR_FILE_EXISTS:
++	case ERROR_ALREADY_EXISTS:
++		return STATUS_OBJECT_NAME_COLLISION;
++	case ERROR_NO_MORE_FILES:
++		return STATUS_NO_MORE_FILES;
+ 	default:
+ 		return STATUS_UNEXPECTED_IO_ERROR;
+ 	}
+diff --git a/src/errors.h b/src/errors.h
+index d9d7050..76e38c7 100644
+--- a/src/errors.h
++++ b/src/errors.h
+@@ -68,6 +68,13 @@
+ #define STATUS_NOT_SUPPORTED ((NTSTATUS)0xC00000BB)
+ #define STATUS_UNEXPECTED_IO_ERROR ((NTSTATUS)0xC00000E9)
+ #define STATUS_PIPE_BROKEN ((NTSTATUS)0xC000014B)
++#define STATUS_NO_MORE_FILES ((NTSTATUS)0x80000006)
++#define STATUS_OBJECT_NAME_NOT_FOUND ((NTSTATUS)0xC0000034)
++#define STATUS_OBJECT_PATH_NOT_FOUND ((NTSTATUS)0xC000003A)
++#define STATUS_OBJECT_NAME_COLLISION ((NTSTATUS)0xC0000035)
++#define STATUS_ACCESS_DENIED ((NTSTATUS)0xC0000022)
++#define STATUS_NOT_A_DIRECTORY ((NTSTATUS)0xC0000103)
++#define STATUS_DIRECTORY_NOT_EMPTY ((NTSTATUS)0xC0000101)
+ 
+ #define S_OK ((HRESULT)0x00000000)
+ 
+diff --git a/src/loader.cpp b/src/loader.cpp
+index f5509b7..0a6cdac 100644
+--- a/src/loader.cpp
++++ b/src/loader.cpp
+@@ -549,42 +549,46 @@ bool loadPEFromSource(wibo::Executable &executable, const PeInputView &source, b
+ 
+ 	if (exec && executable.relocationDelta != 0) {
+ 		if (executable.relocationDirectoryRVA == 0 || executable.relocationDirectorySize == 0) {
+-			DEBUG_LOG("Relocation required but no relocation directory present\n");
+-			return false;
+-		}
+-
+-		uint8_t *relocCursor = executable.fromRVA<uint8_t>(executable.relocationDirectoryRVA);
+-		uint8_t *relocEnd = relocCursor + executable.relocationDirectorySize;
+-		while (relocCursor < relocEnd) {
+-			auto *block = reinterpret_cast<PEBaseRelocationBlock *>(relocCursor);
+-			if (block->sizeOfBlock < sizeof(PEBaseRelocationBlock) ||
+-				block->sizeOfBlock > static_cast<uint32_t>(relocEnd - relocCursor)) {
+-				break;
+-			}
+-			if (block->sizeOfBlock == sizeof(PEBaseRelocationBlock)) {
+-				break;
++			if (header32.sizeOfCode != 0) {
++				DEBUG_LOG("Relocation required but no relocation directory present\n");
++				return false;
+ 			}
+-			size_t entryCount = (block->sizeOfBlock - sizeof(PEBaseRelocationBlock)) / sizeof(uint16_t);
+-			auto *entries = reinterpret_cast<uint16_t *>(relocCursor + sizeof(PEBaseRelocationBlock));
+-			for (size_t i = 0; i < entryCount; ++i) {
+-				uint16_t entry = entries[i];
+-				uint16_t type = entry >> 12;
+-				uint16_t offset = entry & 0x0FFF;
+-				if (type == IMAGE_REL_BASED_ABSOLUTE)
+-					continue;
+-				uintptr_t target = reinterpret_cast<uintptr_t>(executable.imageBase) + block->virtualAddress + offset;
+-				switch (type) {
+-				case IMAGE_REL_BASED_HIGHLOW: {
+-					auto *addr = reinterpret_cast<uint32_t *>(target);
+-					*addr += static_cast<uint32_t>(executable.relocationDelta);
++			DEBUG_LOG("loadPE: no relocation directory present; image has no code\n");
++		} else {
++			uint8_t *relocCursor = executable.fromRVA<uint8_t>(executable.relocationDirectoryRVA);
++			uint8_t *relocEnd = relocCursor + executable.relocationDirectorySize;
++			while (relocCursor < relocEnd) {
++				auto *block = reinterpret_cast<PEBaseRelocationBlock *>(relocCursor);
++				if (block->sizeOfBlock < sizeof(PEBaseRelocationBlock) ||
++					block->sizeOfBlock > static_cast<uint32_t>(relocEnd - relocCursor)) {
+ 					break;
+ 				}
+-				default:
+-					DEBUG_LOG("Unhandled relocation type %u at %08x\n", type, block->virtualAddress + offset);
++				if (block->sizeOfBlock == sizeof(PEBaseRelocationBlock)) {
+ 					break;
+ 				}
++				size_t entryCount = (block->sizeOfBlock - sizeof(PEBaseRelocationBlock)) / sizeof(uint16_t);
++				auto *entries = reinterpret_cast<uint16_t *>(relocCursor + sizeof(PEBaseRelocationBlock));
++				for (size_t i = 0; i < entryCount; ++i) {
++					uint16_t entry = entries[i];
++					uint16_t type = entry >> 12;
++					uint16_t offset = entry & 0x0FFF;
++					if (type == IMAGE_REL_BASED_ABSOLUTE)
++						continue;
++					uintptr_t target =
++						reinterpret_cast<uintptr_t>(executable.imageBase) + block->virtualAddress + offset;
++					switch (type) {
++					case IMAGE_REL_BASED_HIGHLOW: {
++						auto *addr = reinterpret_cast<uint32_t *>(target);
++						*addr += static_cast<uint32_t>(executable.relocationDelta);
++						break;
++					}
++					default:
++						DEBUG_LOG("Unhandled relocation type %u at %08x\n", type, block->virtualAddress + offset);
++						break;
++					}
++				}
++				relocCursor += block->sizeOfBlock;
+ 			}
+-			relocCursor += block->sizeOfBlock;
+ 		}
+ 	}
+ 
+diff --git a/src/macros.h b/src/macros.h
+index f3ff1a0..bf9a376 100644
+--- a/src/macros.h
++++ b/src/macros.h
+@@ -19,6 +19,11 @@
+ #define TEB_GSBASE 0xfb0	   // HostGsBase
+ #define TEB_HAS_FSGSBASE 0xfb8 // HasFsGsBase
+ #define TEB_HOST_CS_SEL 0xfba  // HostCodeSelector
++#define TEB_ENTRY_STACK 0xfc0  // Host stack saved by call_EntryProc
++#define TEB_EXC_SCRATCH 0xfc8  // Guest scratch for SEH context
++#define EXC_SCRATCH_CONTEXT 0x000
++#define EXC_SCRATCH_RECORD 0x300
++#define EXC_SCRATCH_DISPATCH 0x380
+ 
+ #endif
+ 
+diff --git a/src/modules.cpp b/src/modules.cpp
+index ea85158..20efcf0 100644
+--- a/src/modules.cpp
++++ b/src/modules.cpp
+@@ -80,8 +80,8 @@ namespace {
+ const std::array<std::pair<std::string_view, std::string_view>, 18> kApiSet = {
+ 	std::pair{"api-ms-win-core-crt-l1-1-0.dll", "msvcrt.dll"},
+ 	std::pair{"api-ms-win-core-crt-l2-1-0.dll", "msvcrt.dll"},
+-	std::pair{"api-ms-win-crt-conio-l1-1-0.dll", "msvcrt.dll"},
+-	std::pair{"api-ms-win-crt-convert-l1-1-0.dll", "msvcrt.dll"},
++	std::pair{"api-ms-win-crt-conio-l1-1-0.dll", "ucrtbase.dll"},
++	std::pair{"api-ms-win-crt-convert-l1-1-0.dll", "ucrtbase.dll"},
+ 	std::pair{"api-ms-win-crt-environment-l1-1-0.dll", "ucrtbase.dll"},
+ 	std::pair{"api-ms-win-crt-filesystem-l1-1-0.dll", "ucrtbase.dll"},
+ 	std::pair{"api-ms-win-crt-heap-l1-1-0.dll", "ucrtbase.dll"},
+diff --git a/src/tls.cpp b/src/tls.cpp
+index 5e76b07..ef2c152 100644
+--- a/src/tls.cpp
++++ b/src/tls.cpp
+@@ -238,6 +238,7 @@ void initializeTib(TEB *tib) {
+ 	if (!tib) {
+ 		return;
+ 	}
++	tib->Tib.ExceptionList = 0xFFFFFFFFu;
+ 	std::lock_guard lock(g_tlsMutex);
+ 	if (std::find(g_activeTibs.begin(), g_activeTibs.end(), tib) != g_activeTibs.end()) {
+ 		return;
+diff --git a/src/types.h b/src/types.h
+index e73e409..894cd8b 100644
+--- a/src/types.h
++++ b/src/types.h
+@@ -553,6 +553,8 @@ typedef struct _TEB {
+ 	void *HostGsBase;
+ 	bool HasFsGsBase;
+ 	WORD HostCodeSelector;
++	void *EntryHostStack;
++	GUEST_PTR ExceptionScratch;
+ #endif
+ } TEB;
+ typedef GUEST_PTR PTEB;
+@@ -585,6 +587,12 @@ static_assert(offsetof(TEB, HasFsGsBase) == TEB_HAS_FSGSBASE);
+ #ifdef TEB_HOST_CS_SEL
+ static_assert(offsetof(TEB, HostCodeSelector) == TEB_HOST_CS_SEL);
+ #endif
++#ifdef TEB_ENTRY_STACK
++static_assert(offsetof(TEB, EntryHostStack) == TEB_ENTRY_STACK);
++#endif
++#ifdef TEB_EXC_SCRATCH
++static_assert(offsetof(TEB, ExceptionScratch) == TEB_EXC_SCRATCH);
++#endif
+ 
+ typedef struct _MEMORY_BASIC_INFORMATION {
+ 	GUEST_PTR BaseAddress;
+diff --git a/tools/gen_trampolines.py b/tools/gen_trampolines.py
+index a69c245..5c78897 100644
+--- a/tools/gen_trampolines.py
++++ b/tools/gen_trampolines.py
+@@ -724,6 +724,10 @@ def emit_cc_thunk64(f: FuncInfo | TypedefInfo, lines: List[str]):
+             lines.append("\tREAD_FSBASE r9, rbx")
+             lines.append("\tmov qword ptr [rbx+TEB_FSBASE], r9")
+ 
++        if f.name == "EntryProc":
++            # Preserve the outer host stack across non-local guest jumps (SEH)
++            lines.append("\tmov qword ptr [rbx+TEB_ENTRY_STACK], rsp")
++
+         # Save RSP and load guest stack
+         lines.append("\tmov rbp, qword ptr [rbx+TEB_SP]")
+         lines.append("\tmov qword ptr [rbx+TEB_SP], rsp")
+@@ -785,7 +789,10 @@ def emit_cc_thunk64(f: FuncInfo | TypedefInfo, lines: List[str]):
+             lines.append("\tWRITE_FSBASE r9, rbx")
+ 
+         # Restore host stack
+-        lines.append("\tmov rsp, qword ptr [rbx+TEB_SP]")
++        if f.name == "EntryProc":
++            lines.append("\tmov rsp, qword ptr [rbx+TEB_ENTRY_STACK]")
++        else:
++            lines.append("\tmov rsp, qword ptr [rbx+TEB_SP]")
+         lines.append("\tmov qword ptr [rbx+TEB_SP], rbp")
+ 
+         # Restore rbp, rbx and return
