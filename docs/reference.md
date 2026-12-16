@@ -101,6 +101,7 @@ Worker logs report units reused/compiled; see `docs/productivity.md` for measure
 | `src/client/` | `td` CLI, MCP server for agents, Ghidra integration |
 | `ghidra_scripts/` | ExportFunctions (bootstrap), ApplySymbols, DecompileAt, DisassembleAt |
 | `toolchain/msvc2010/` | Dockerfile for cl.exe under Wine (you supply the compiler files) |
+| `toolchain/msvc-v142/` | VS2019 v142 compiler image: `Dockerfile` (cl.exe under Wine), `Dockerfile.wibo` (the image the server runs) |
 | `template/` | skeleton of the decomp repo: `data/decomp.json`, `data/toolchain.lock.json`; the project's own root `AGENTS.md` is the only agent guide |
 | `deploy/` | install script, systemd unit, Caddyfile, nftables firewall |
 | `deploy/forgejo/` | Forgejo git dashboard at `/git/`: installer (checksum + signature verified), config, unit |
@@ -121,6 +122,24 @@ td-server user add alice --role reviewer
 td-server toolchain pack                        # the compiler package td toolchain install downloads
 td-server toolchain pack --name ragnarok-vc90 --from /opt/kits/vc90   # each extra compiler
 ```
+
+### v142 compiler image
+
+The server compiles v142 units with `rodecomp/compiler:v142-wibo-glibc`: the Wine image
+`rodecomp/compiler:v142` plus [wibo](https://github.com/decompals/wibo), a small PE loader that
+runs the 32-bit-host cl.exe about 25% faster than Wine with the same results. Build both on the
+server, base first:
+
+```sh
+docker build -t rodecomp/compiler:v142 toolchain/msvc-v142
+docker build -f toolchain/msvc-v142/Dockerfile.wibo -t rodecomp/compiler:v142-wibo-glibc toolchain/msvc-v142
+```
+
+The first downloads the Hostx64 compiler, the second wibo (upstream commit plus
+`toolchain/msvc-v142/wibo.patch`) and the HostX86 compiler, all from pinned, checksummed sources.
+`clSha256` still pins the Hostx64 cl.exe that `td toolchain install` gives contributors. To go back
+to Wine, set the runner's `image` in `server.json` to `rodecomp/compiler:v142` and restart the
+worker; the compile cache is keyed by image, so results from the two never mix.
 
 `td toolchain install` downloads the default package and one per extra compiler the project's
 compile.json `shapeToolchains` names, and makes each a runner of that name; other runners in the
