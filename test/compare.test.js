@@ -413,6 +413,30 @@ test('a copy whose calls reach copies of the same helpers is the same code, give
   assert.ok(!sameTarget(differ.pe, differ.target, differ.COPY, differ.sizeAt), 'helpers differ in an immediate');
 });
 
+test('a byte-identical copy without an EH prologue is the same code, given the symbol sizes', () => {
+  const text = Buffer.alloc(0x100, 0xcc);
+  const BASE = 0x401000, A = BASE, B = BASE + 0x40, SHARED = BASE + 0x80, OTHER = BASE + 0xc0;
+  const put = (va, hex) => Buffer.from(hex, 'hex').copy(text, va - BASE);
+  const call = (from, to) => put(from, 'e8' + Buffer.from(Int32Array.of(to - from - 5).buffer).toString('hex'));
+  for (const fn of [A, B]) {
+    put(fn, '558bec6a01');
+    call(fn + 5, SHARED);
+    put(fn + 10, '5dc3');
+  }
+  put(SHARED, 'c3');
+  put(OTHER, '558bec6a02');
+  call(OTHER + 5, SHARED);
+  put(OTHER + 10, '5dc3');
+  const pe = new PEImage(buildPe({ sections: [{ name: '.text', rva: 0x1000, data: text }] }));
+  const sizes = new Map([[A, 12], [B, 12], [SHARED, 1], [OTHER, 12]]);
+  const sizeAt = (a) => sizes.get(a) ?? null;
+  const target = { addr: A, size: 12 };
+  assert.ok(sameTarget(pe, target, B, sizeAt), 'copies differ only by a relative reference to one target');
+  assert.ok(!sameTarget(pe, target, B), 'without symbol sizes nothing is claimed');
+  assert.ok(!sameTarget(pe, target, B, (a) => (a === B ? 13 : sizeAt(a))), 'the copy has another size');
+  assert.ok(!sameTarget(pe, target, OTHER, sizeAt), 'copies differ in an immediate');
+});
+
 // .idata at RVA 0x2000: one descriptor for sdk.dll whose IAT holds Foo twice and Bar once.
 function importImage() {
   const idata = Buffer.alloc(0x100);

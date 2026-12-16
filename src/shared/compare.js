@@ -781,7 +781,7 @@ export function sameTarget(pe, target, actual, sizeAt = null) {
     const b = pe.read(actual, size);
     const nested = sizeAt ? nestedCopies(pe, sizeAt, target.addr, actual) : null;
     if (!a.subarray(0, EH_PROLOG.length).equals(EH_PROLOG) || !b.subarray(0, EH_PROLOG.length).equals(EH_PROLOG)) {
-      return !!nested && sizeAt(actual) === size && sameBytes(a, b, actual - target.addr, nested) && nested.used > 0;
+      return !!nested && sizeAt(actual) === size && sameBytes(a, b, actual - target.addr, nested);
     }
     const at = EH_PROLOG.length;
     const relocs = pe.baseRelocations();
