@@ -404,10 +404,24 @@ function constantPrefixes(bytes) {
   return out;
 }
 
+/**
+ * A COMDAT section is never trimmed (coff.js), so MSVC's int3 after a noreturn call stays in our
+ * bytes. When the original has int3 at the same place, the symbol database just ends the function
+ * before them: those bytes are padding on both sides, not a size difference.
+ */
+function int3Tail(fn, origSize, pe, addr) {
+  const ours = fn.bytes;
+  if (!origSize || ours.length <= origSize || fn.relocs.some((r) => r.offset + r.width > origSize)) return ours;
+  for (let i = origSize; i < ours.length; i++) if (ours[i] !== 0xcc) return ours;
+  const orig = pe.read(addr + origSize, ours.length - origSize);
+  for (let i = 0; i < orig.length; i++) if (orig[i] !== 0xcc) return ours;
+  return ours.subarray(0, origSize);
+}
+
 /** Compares one compiled function with the original bytes at `addr`. */
 // trace: collects what the comparison leaves out on purpose and the constants it read (selfcheck.js).
 export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc, literalOf, constantOf = null, eh, sizeAt = null, trace = null }) {
-  const ours = fn.bytes;
+  const ours = int3Tail(fn, origSize, pe, addr);
   const compareLen = Math.max(ours.length, origSize || 0);
   const orig = pe.read(addr, compareLen);
   const masked = new Uint8Array(compareLen);
