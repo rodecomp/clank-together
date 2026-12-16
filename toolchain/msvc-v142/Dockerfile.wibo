@@ -1,0 +1,32 @@
+# rodecomp/compiler:v142 plus wibo (a lightweight PE loader) running the 32-bit-host
+# cl.exe in place of Wine. wibo only loads PE32 i386 images, so this adds the HostX86/x86
+# compiler (same 14.29.30133 toolset as Hostx64/x86) from the pinned manifest.
+# wibo itself is built for an x86-64 host: the patch's SEH dispatch (RaiseException/RtlUnwind),
+# which cl.exe needs for the C++ exceptions it throws and catches internally, is x86-64 only.
+# It links glibc dynamically, on the base image's Debian release: /execution-charset:.949 makes
+# cl convert through iconv("CP949"), which musl lacks and static glibc cannot load (gconv).
+#
+# Build:  docker build -f Dockerfile.wibo -t rodecomp/compiler:v142-wibo-glibc toolchain/msvc-v142
+FROM debian:13-slim AS wibo
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git cmake ninja-build make gcc g++ python3 python3-venv python3-pip libclang-19-dev \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /wibo
+RUN git clone https://github.com/decompals/wibo.git . && git checkout 9f6f2cf13d826d49ce0f8dc068895c3f38a98ae4
+COPY wibo.patch /wibo.patch
+RUN git apply /wibo.patch \
+ && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/x86_64-linux-gcc.cmake \
+      -DLIBCLANG_LIBRARY=/usr/lib/llvm-19/lib/libclang-19.so.19 \
+      -DWIBO_ENABLE_LTO=OFF -DWIBO_ENABLE_FIXTURE_TESTS=OFF -DWIBO_ENABLE_LIBURING=OFF \
+ && cmake --build build && strip -g build/wibo
+
+FROM debian:13-slim AS hostx86
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY download-hostx86.py /build/download-hostx86.py
+WORKDIR /build
+RUN python3 download-hostx86.py
+
+FROM rodecomp/compiler:v142
+COPY --from=wibo /wibo/build/wibo /usr/local/bin/wibo
+COPY --from=hostx86 /build/toolchain/VC/Tools/MSVC/14.29.30133/bin/Hostx86 /opt/toolchain/VC/Tools/MSVC/14.29.30133/bin/Hostx86
+COPY env-wibo.sh /opt/td/env.sh
+RUN chmod -R a+rX /opt/toolchain /usr/local/bin/wibo

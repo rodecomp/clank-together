@@ -8,7 +8,7 @@
   "runners": {
     "ragnarok": {
       "type": "docker",
-      "image": "rodecomp/compiler:v142",
+      "image": "rodecomp/compiler:v142-wibo-glibc",
       "toolchainRoot": "Z:\\opt\\toolchain",
       "jobVolume": "rodecomp_data",
       "jobVolumeRoot": "/var/lib/docker/volumes/rodecomp_data/_data",
