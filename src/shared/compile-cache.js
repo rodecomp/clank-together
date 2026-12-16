@@ -175,16 +175,26 @@ export class CompileCache {
   /**
    * Stores a successful compile. `includes`: project headers it included (job-relative), from
    * /showIncludes. `log` is stored with the job directory replaced by a placeholder.
+   * `startedMs`: when the compile started. The headers are hashed after the compile, so one
+   * written since then (a checkout, a stash, another process sharing the job directory) may not
+   * be what the compiler read: like ccache, nothing is stored then, or old outputs would be filed
+   * under the new contents and returned for them.
    */
-  store(key, outBase, { includes, log, hasPre, root }) {
+  store(key, outBase, { includes, log, hasPre, root, startedMs }) {
     if (!this.enabled) return;
     try {
       const deps = {};
       for (const rel of includes) {
-        const h = this.fileHash(rel);
-        if (h === null) return; // a header vanished during the compile: nothing reliable to store
-        deps[rel] = h;
+        const abs = path.join(this.jobDir, rel);
+        let st;
+        try {
+          st = fs.statSync(abs);
+        } catch {
+          return; // a header vanished during the compile: nothing reliable to store
+        }
+        if (startedMs !== undefined && st.mtimeMs >= startedMs) return;
       }
+      for (const rel of includes) deps[rel] = this.fileHash(rel);
       const parts = { obj: fs.readFileSync(outBase + '.obj'), cod: fs.readFileSync(outBase + '.cod'), pre: hasPre ? fs.readFileSync(outBase + '.i') : null };
       const storedLog = log.split(root).join('${JOB}');
       const out = sha(Buffer.concat([parts.obj, parts.cod, parts.pre ?? Buffer.alloc(0), Buffer.from(storedLog)]));

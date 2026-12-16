@@ -281,6 +281,7 @@ async function runDocker({ jobDir, list, project, toolchain, runner, named, time
     fs.writeFileSync(path.join(jobDir, out + '.sh'), unit.join('\n') + '\n');
   });
   if (todo.length) {
+    const startedMs = Date.now();
     const scripts = todo.map(({ file }) => shQuote(`/job/out/${outputBase(file)}.sh`));
     const lines = ['#!/bin/sh', 'set -u', '. /opt/td/env.sh', `printf '%s\\0' ${scripts.join(' ')} | xargs -0 -P ${jobs} -n 1 sh`];
     fs.writeFileSync(path.join(jobDir, 'build.sh'), lines.join('\n') + '\n');
@@ -324,7 +325,7 @@ async function runDocker({ jobDir, list, project, toolchain, runner, named, time
       const timedOut = r.timedOut && status !== 'complete' && status !== 'failed';
       const log = (fs.existsSync(base + '.log') ? fs.readFileSync(base + '.log', 'utf8') : '') + (timedOut ? '\n[build timed out]' : '');
       results[i] = collect(jobDir, file, log, { completed: status === 'complete', timedOut, wantPre: pre });
-      if (key && results[i].ok) cache.store(key, base, { includes: results[i].includes, log, hasPre: pre, root: roots.src });
+      if (key && results[i].ok) cache.store(key, base, { includes: results[i].includes, log, hasPre: pre, root: roots.src, startedMs });
     }
   }
   cache?.prune();
@@ -367,6 +368,7 @@ async function runLocal({ jobDir, list, project, toolchain, runner, named, timeo
         results[i] = { ...collect(jobDir, file, hit.log, { completed: true, timedOut: false, wantPre }), cached: true };
         continue;
       }
+      const startedMs = Date.now();
       const step = async (args, stdoutFile) => {
         const release = await slot();
         try {
@@ -379,7 +381,7 @@ async function runLocal({ jobDir, list, project, toolchain, runner, named, timeo
       const timedOut = a.timedOut || (a.code === 0 && b.timedOut);
       const log = `== ${file}\n${a.output}${a.code === 0 ? b.output : ''}${timedOut ? '\n[build timed out]' : ''}`;
       results[i] = collect(jobDir, file, log, { completed: a.code === 0 && b.code === 0, timedOut, wantPre });
-      if (key && results[i].ok) cache.store(key, base, { includes: results[i].includes, log, hasPre: wantPre, root: roots.src });
+      if (key && results[i].ok) cache.store(key, base, { includes: results[i].includes, log, hasPre: wantPre, root: roots.src, startedMs });
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, runner.jobs ?? 1) }, worker));
