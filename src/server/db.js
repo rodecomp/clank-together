@@ -420,6 +420,9 @@ export class Store {
     this.addColumn('batches', 'kind', "TEXT NOT NULL DEFAULT 'code'");
     this.db.exec('CREATE INDEX IF NOT EXISTS events_type_at ON events(type, at)'); // merge rates, feed
     this.db.exec('CREATE INDEX IF NOT EXISTS attempts_batch ON attempts(batch_id)');
+    // An account's recent batches (submitBatch's limits, inside its write transaction): without it
+    // that read scans every batch with its files and holds the write lock past busy_timeout.
+    this.db.exec('CREATE INDEX IF NOT EXISTS batches_user_time ON batches(user_id, created_at)');
     this.db.exec('CREATE INDEX IF NOT EXISTS attempts_task_state ON attempts(task_id, state)'); // candidates on their way (improvable)
     this.db.exec('CREATE INDEX IF NOT EXISTS peer_reviews_reviewer ON peer_reviews(reviewer_id, created_at)'); // reviewer trust
     // Admin-set weight is capped at 2 (peer.js setReviewWeight); bring older settings and their waiting verdicts down.
