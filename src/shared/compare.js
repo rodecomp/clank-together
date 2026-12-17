@@ -190,6 +190,24 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
   const sizes = new Map([...objFns].map(([n, f]) => [n, f.bytes.length]));
   const found = bindAnnotations({ listing, file, annotations, nameIndex, symbols, sizes, locations: obj.functionLines() });
   const { byAnn, errors } = found;
+  // A header or template function is emitted by every unit that uses it, but annotated once, in a
+  // file this unit may not include. The linker keeps one unit's copy (linked.js), which must be
+  // measurable there: a function whose known decorated name this object defines, and that no
+  // annotation bound here, is compared as the copy this unit emits.
+  // Only names this object defines are looked up: symbols and nameIndex record what they read.
+  const implicit = new Set();
+  const boundHere = new Set(byAnn.values());
+  const annotatedIds = new Set([...byAnn.keys()].map((a) => a.id));
+  const annotationOf = new Map(annotations.filter((a) => a.kind === 'FUNCTION').map((a) => [a.id, a]));
+  for (const fn of objFns.values()) {
+    if (fn.isStatic || boundHere.has(fn.name)) continue;
+    const id = nameIndex.get(fn.name);
+    const a = id ? annotationOf.get(id) : null;
+    if (!a || annotatedIds.has(id) || symbols.get(id)?.decorated !== fn.name) continue;
+    byAnn.set(a, fn.name);
+    boundHere.add(fn.name);
+    implicit.add(a);
+  }
   // A file-local static (s_ScriptFunctions, a function's static local) has the same name in every
   // unit that defines one: it is known by its object and name (Foo_Scripts.obj|s_ScriptFunctions),
   // never by the name alone, which would tie every unit's table to one address.
@@ -256,12 +274,13 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
     };
     const { r, reach } = judge(pe);
     const damage = selfcheck && r.status !== STATUS.MISMATCH ? selfcheckFunction({ pe, addr: sym.addr, length: fn.bytes.length, judge, stride: selfcheck.stride }) : null;
-    inferred.push(...r.inferred);
+    // An implicit copy only measures the linked candidate; names are learned from annotated code.
+    if (!implicit.has(a)) inferred.push(...r.inferred);
     delete r.inferred;
     const deletingDestructor = /^\?\?1/.test(symbol) && isDeletingDestructor(pe, sym.addr, sym.size);
     // Names without an ID that the reached pieces refer to are claims like the function's own.
     if (reach?.pending) inferred.push(...reach.pending.map((p) => ({ symbol: p.symbol, addr: p.actual })));
-    functions.push({ ...base, addr: sym.addr, ...r, ...(reach && { reach }), ...(damage && { selfcheck: damage }), ...(deletingDestructor && { deletingDestructor: true }), asm: procText(proc) });
+    functions.push({ ...base, addr: sym.addr, ...r, ...(reach && { reach }), ...(damage && { selfcheck: damage }), ...(deletingDestructor && { deletingDestructor: true }), ...(implicit.has(a) && { implicit: true }), asm: procText(proc) });
   }
 
   const boundSymbols = new Set([...bindings.keys(), ...byAnn.values()]);

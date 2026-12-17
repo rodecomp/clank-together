@@ -202,6 +202,8 @@ export function bestResults(check, ownerOf = null, linkedOf = null) {
           continue;
         }
       }
+      // An implicit copy (compare.js) stands only as the copy the linker keeps.
+      if (f.implicit) continue;
       const b = best.get(f.id);
       if (!b || RANK[f.status] > RANK[b.f.status]) {
         best.set(f.id, { f, unit: u.file });
@@ -1029,7 +1031,7 @@ export class Verifier {
     // when any copy still matches.
     const copies = new Map();
     for (const u of check.units) for (const f of u.functions) {
-      if (!(fileSet.has(f.file) || headerChanged) || targets.has(f.id) || !f.codeHash) continue;
+      if (f.implicit || !(fileSet.has(f.file) || headerChanged) || targets.has(f.id) || !f.codeHash) continue;
       if (!copies.has(f.id)) copies.set(f.id, []);
       copies.get(f.id).push({ ...f, unit: u.file });
     }
@@ -1373,7 +1375,7 @@ export class Verifier {
     feedback.unknownReferences = rec.unknown.map((u) => ({ symbol: u.decorated, addr: '0x' + u.addr.toString(16) }));
     feedback.otherFunctions = check.units
       .filter((u) => fileSet.has(u.file))
-      .flatMap((u) => u.functions.filter((f) => f.id !== targetId).map((f) => ({ id: f.id, status: f.status, score: f.score })));
+      .flatMap((u) => u.functions.filter((f) => f.id !== targetId && !f.implicit).map((f) => ({ id: f.id, status: f.status, score: f.score })));
     const unannotated = check.units.filter((u) => fileSet.has(u.file)).flatMap((u) => u.unannotated);
     if (unannotated.length) feedback.warnings.push(`compiled functions without an annotation: ${unannotated.slice(0, 10).join(', ')}`);
     if (changedHeaders.length) feedback.warnings.push(`header changes (${changedHeaders.join(', ')}) need extra review`);

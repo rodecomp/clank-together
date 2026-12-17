@@ -36,6 +36,23 @@ function run({ objPatch, globalName, nameIndex = new Map(), syms = symbols(), re
   return { result, fn: result.functions[0] };
 }
 
+test('a linked copy of a function annotated in another file is compared by its known decorated name', () => {
+  const f = fixture();
+  // The annotation lives in a header this unit's listing never names (a template copy).
+  const annotations = parseAnnotations(f.source, 'src/other.h').annotations;
+  const measure = (syms, nameIndex) => compareObject({ obj: new CoffObject(f.obj), listing: parseListing(f.listing), file: 'src/user.cpp', annotations, symbols: syms, nameIndex, pe: new PEImage(f.pe) });
+  const name = '?Update@Player@@QAEXXZ';
+  const known = symbols([{ id: 'fn_00001', kind: 'function', addr: FN_ADDR, size: 15, decorated: name }]);
+  const index = new Map([[name, 'fn_00001'], ['?Callee@@YAXXZ', 'fn_00002'], ['?g_val@@3HA', 'gl_00001']]);
+  const fn = measure(known, index).functions.find((x) => x.id === 'fn_00001');
+  assert.equal(fn?.status, STATUS.EXACT);
+  assert.equal(fn.implicit, true);
+  assert.equal(fn.symbol, name);
+  // Without the recorded name, or with another ID behind it, nothing is claimed.
+  assert.equal(measure(symbols(), index).functions.length, 0);
+  assert.equal(measure(known, new Map([...index, [name, 'fn_00009']])).functions.length, 0);
+});
+
 test('FH3 exactness depends on linked metadata, catch and unwind actions, and the dispatcher', () => {
   const owner = '?Update@Player@@QAEXXZ';
   const sym = (name, section, value = 0, type = 0) => ({ name, section, value, type });

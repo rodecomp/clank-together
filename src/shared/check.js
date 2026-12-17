@@ -211,6 +211,8 @@ export function jobDirFor(base, name) {
  */
 export function markCopies(summary, symbols) {
   for (const u of summary.units ?? []) {
+    // An implicit copy (compare.js) is shown only where the linker keeps it.
+    if (u.functions) u.functions = u.functions.filter((f) => !f.implicit || symbols?.get(f.id)?.linked_unit === u.file);
     for (const f of u.functions ?? []) {
       const linked = symbols?.get(f.id)?.linked_unit;
       if (linked && linked !== u.file && f.status !== STATUS.COPY) Object.assign(f, { status: STATUS.COPY, measured: f.status, linkedUnit: linked });
@@ -242,6 +244,7 @@ export function summarizeCheck(result, rec, files = null) {
         diffRegions: f.diffRegions?.slice(0, 12),
         relocations: f.relocations,
         ...(f.deletingDestructor && { deletingDestructor: true }),
+        ...(f.implicit && { implicit: true }),
         ...(f.reach && { reach: f.reach }),
         ...(f.selfcheck && { selfcheck: f.selfcheck }),
       })),
