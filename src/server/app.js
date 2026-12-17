@@ -1427,6 +1427,10 @@ export function createApp(ctx) {
     // tasks_done_stays_done trigger lets a done task move to 'open' only.
     if (body.state === 'open' && t.state === 'done' && body.force === true) {
       store.run(`UPDATE tasks SET state = 'open', lease_user = NULL, lease_expires = NULL, updated_at = ? WHERE id = ?`, now(), t.id);
+    } else if (body.state === 'open' && t.state === 'skipped') {
+      // A skip attempt sets best_attempt, so reopen() would pick needs_cleanup, which the
+      // tasks_done_stays_done trigger silently ignores for a skipped task.
+      store.run(`UPDATE tasks SET state = 'open', lease_user = NULL, lease_expires = NULL, updated_at = ? WHERE id = ?`, now(), t.id);
     } else if (body.state === 'open' && t.state !== 'done') tasks.reopen(t.id);
     // An admin closes a task whose code reached main through a merged maintenance batch, which
     // carries no function tasks. The batch must be merged and name the task's function.

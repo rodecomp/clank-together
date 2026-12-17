@@ -1865,6 +1865,16 @@ test('admin: a done task is reopened only with force, and then as open', async (
   ctx.store.run(`UPDATE tasks SET state = 'done' WHERE id = ?`, done.id);
 });
 
+test('admin: a skipped task with a merged skip attempt reopens as open', async () => {
+  await ctx.accounts.createUser('rvadminskip', 'admin', PASSWORD);
+  const cookie = await login('rvadminskip');
+  const t = ctx.store.get(`SELECT id, state, best_attempt FROM tasks WHERE state = 'open' LIMIT 1`);
+  ctx.store.run(`UPDATE tasks SET state = 'skipped', best_attempt = 1 WHERE id = ?`, t.id);
+  const res = await request('POST', `/api/admin/tasks/${t.id}`, { state: 'open' }, { cookie });
+  assert.equal(res.body.state, 'open');
+  ctx.store.run(`UPDATE tasks SET state = ?, best_attempt = ? WHERE id = ?`, t.state, t.best_attempt, t.id);
+});
+
 test('admin: task reopen accepts admin API tokens but not maintainer tokens', async () => {
   await ctx.accounts.createUser('rvadmintok', 'admin', PASSWORD);
   await ctx.accounts.createUser('rvmainttok', 'maintainer', PASSWORD);
