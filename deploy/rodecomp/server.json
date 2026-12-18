@@ -15,6 +15,17 @@
       "memory": "6g",
       "cpus": 8,
       "jobs": 8
+    },
+    "ragnarok-vc90": {
+      "type": "docker",
+      "image": "rodecomp/compiler:vc90-wibo",
+      "toolchainRoot": "Z:\\opt\\vc90",
+      "jobVolume": "rodecomp_data",
+      "jobVolumeRoot": "/var/lib/docker/volumes/rodecomp_data/_data",
+      "memory": "6g",
+      "cpus": 8,
+      "jobs": 8,
+      "wine": "wibo"
     }
   },
   "allowUnsandboxedRunners": false,
@@ -27,5 +38,6 @@
   "ghidraJavaHome": "/opt/java/openjdk",
   "ghidraMaxMem": "4G",
   "submitsPerHour": 300,
-  "leaseMinutes": 30
+  "leaseMinutes": 30,
+  "distributeToolchain": true
 }
