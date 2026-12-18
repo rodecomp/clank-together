@@ -482,7 +482,7 @@ export class Merger {
     const results = [];
     const allowRegressions = attempts.some((a) => a.regressions_accepted);
     for (const a of attempts) {
-      const ev = this.verifier.evaluate({ check, rec, targetId: a.symbol_id, files: merged.files, changedHeaders, outside, allowRegressions, revised: attempts.map((x) => x.symbol_id) });
+      const ev = this.verifier.evaluate({ check, rec, targetId: a.symbol_id, files: merged.files, changedHeaders, outside, allowRegressions });
       // Byte-identical, or confirmed by peers and approved by a human; anything worse bounces.
       const identical = ev.state === 'approved' || ev.state === 'in_review';
       const peerConfirmed = ev.state === 'peer_review' && this.peers?.confirmed(a.id);

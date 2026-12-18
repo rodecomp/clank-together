@@ -138,24 +138,28 @@ test('a peer-confirmed function may move closer to the original, not away from i
   assert.deepEqual(v.regressions(at(0.895)).map((r) => r.was), ['peer-confirmed']);
 });
 
-// A revision of a peer-confirmed function goes back to peer review: a faithful change that lowers
-// its own score is for reviewers to judge. Its neighbours stay protected, and so does an exact match.
-test('the revised function itself may lower its peer-confirmed score', () => {
+// No submission may lower a score on main: not a neighbour's, not the revised function's own, and
+// not a merged mismatch that was never peer-confirmed.
+test('a lower score is a regression, also for the revised function', () => {
   const v = Object.create(Verifier.prototype);
   v.repo = { git: () => '' };
   v.store = { all: () => [
     { symbol_id: 'fn_01724', file: 'A.cpp', status: 'mismatch', score: 0.625, confirmed: 1 },
     { symbol_id: 'fn_01726', file: 'A.cpp', status: 'mismatch', score: 0.924, confirmed: 1 },
     { symbol_id: 'fn_01721', file: 'A.cpp', status: 'exact', score: 1, confirmed: 0 },
+    { symbol_id: 'fn_01730', file: 'A.cpp', status: 'mismatch', score: 0.8, confirmed: 0 },
+    { symbol_id: 'fn_01731', file: 'A.cpp', status: 'mismatch', score: 0.8, confirmed: 0 },
   ] };
   const check = { units: [{ file: 'A.cpp', compiled: true, functions: [
     { id: 'fn_01724', status: 'mismatch', score: 0.617 },
     { id: 'fn_01726', status: 'mismatch', score: 0.9 },
     { id: 'fn_01721', status: 'mismatch', score: 0.99 },
+    { id: 'fn_01730', status: 'mismatch', score: 0.79 },
+    { id: 'fn_01731', status: 'mismatch', score: 0.85 },
   ] }] };
-  assert.deepEqual(v.regressions(check).map((r) => r.id), ['fn_01724', 'fn_01726', 'fn_01721']);
-  assert.deepEqual(v.regressions(check, {}, new Map(), new Set(['fn_01724'])).map((r) => r.id), ['fn_01726', 'fn_01721']);
-  assert.deepEqual(v.regressions(check, {}, new Map(), new Set(['fn_01721'])).map((r) => r.id), ['fn_01724', 'fn_01726', 'fn_01721'], 'an exact match lost by its own revision still counts');
+  const found = v.regressions(check);
+  assert.deepEqual(found.map((r) => r.id), ['fn_01724', 'fn_01726', 'fn_01721', 'fn_01730']);
+  assert.deepEqual(found.map((r) => r.was), ['peer-confirmed', 'peer-confirmed', 'exact', 'mismatch']);
 });
 
 // A function whose annotation an older merge removed from main (its record still says exact)

@@ -413,9 +413,7 @@ test('an admin accepts a batch sent back only for lower scores; it merges past t
   const rec = { conflicts: [], unknown: [], learned: [] };
   const ev = (allowRegressions, targetId = 'fn_00003') => ctx.verifier.evaluate({ check: lower, rec, targetId, files: { 'src/a.cpp': '' }, changedHeaders: [], allowRegressions });
   assert.equal(ev(false).state, 'needs_cleanup', 'a lower score of a confirmed neighbour is a regression');
-  assert.equal(ev(false, 'fn_00002').state, 'peer_review', 'the revised function itself goes to its reviewers');
-  const both = ctx.verifier.evaluate({ check: lower, rec, targetId: 'fn_00003', files: { 'src/a.cpp': '' }, changedHeaders: [], revised: ['fn_00002', 'fn_00003'] });
-  assert.equal(both.state, 'peer_review', 'a confirmed function revised in the same batch goes to its reviewers too');
+  assert.equal(ev(false, 'fn_00002').state, 'needs_cleanup', 'the revised function itself may not lower its score');
   assert.equal(ev(true).state, 'peer_review', 'accepted: judged like any other mismatch');
   ctx.store.run(`DELETE FROM func_status`);
 
@@ -1813,14 +1811,13 @@ test('revisions: merged functions of a claimed region are reviewed again; the ta
     assert.equal(kept.state, 'peer_review', JSON.stringify(kept));
     await call('POST', `/api/attempts/${kept.attemptId}/withdraw`, {}, author);
 
-    // A revision that moves a confirmed function away from the original goes to its reviewers again:
-    // a faithful rewrite may score lower, and judging that is what peer review is for.
+    // A revision that moves a function away from the original lowers the project's score: refused.
     const worse = await submit([taskA], onMain.replace('return 1;', 'int worse = 1; return worse;'));
     assert.equal(worse.status, 200, JSON.stringify(worse.body));
     assert.equal(worse.body.attempts[0].competing, true);
     const worseFn = (await settle(worse.body.batchId)).functions[0];
-    assert.equal(worseFn.state, 'peer_review', JSON.stringify(worseFn));
-    await call('POST', `/api/attempts/${worseFn.attemptId}/withdraw`, {}, author);
+    assert.equal(worseFn.state, 'needs_cleanup', JSON.stringify(worseFn));
+    assert.match(worseFn.summary, /breaks 1 function/);
     assert.equal(ctx.tasks.get(taskA).state, 'done');
     // Rewriting a merged function the submission does not list is refused: it would merge unreviewed.
     const better = onMain.replace('return 1;', 'int better = 1; return better;');

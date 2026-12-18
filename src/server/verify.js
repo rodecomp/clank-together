@@ -939,11 +939,10 @@ export class Verifier {
     return changed;
   }
 
-  /** Functions that match on main but would no longer match with this change. `moves` (new path ->
-   * old path) counts a moved unit's functions, still recorded under the old path, as compiled.
-   * `revised` are the functions the submission itself revises: they go to peer review, so a lower
-   * score there is for reviewers to judge, not a regression; losing an exact match still is. */
-  regressions(check, files = {}, moves = new Map(), revised = new Set()) {
+  /** Functions on main that this change would make worse: an exact match lost, or a lower score.
+   * `moves` (new path -> old path) counts a moved unit's functions, still recorded under the old
+   * path, as compiled. A revision of a function may not lower its own score either. */
+  regressions(check, files = {}, moves = new Map()) {
     const linkedOf = linkedLookup(this.store, this.project, check);
     const best = bestResults(check, null, linkedOf);
     const results = new Map([...best].map(([id, b]) => [id, b.f]));
@@ -951,7 +950,7 @@ export class Verifier {
     const compiledUnits = new Set(check.units.filter((u) => u.compiled).map((u) => u.file));
     const out = [];
     // An accepted "no decompile" claim retires the function: removing its old annotation is the fix.
-    for (const row of this.store.all(`SELECT symbol_id, file, status, score, confirmed FROM func_status WHERE (status IN ('exact', 'match_unresolved') OR confirmed = 1) AND symbol_id NOT IN (SELECT symbol_id FROM tasks WHERE state = 'skipped')`)) {
+    for (const row of this.store.all(`SELECT symbol_id, file, status, score, confirmed FROM func_status WHERE status IN ('exact', 'match_unresolved', 'mismatch') AND symbol_id NOT IN (SELECT symbol_id FROM tasks WHERE state = 'skipped')`)) {
       if (!compiledFiles.has(row.file)) continue;
       // The copy the linker keeps comes from a unit this check did not compile: the record stays.
       const owner = results.has(row.symbol_id) ? null : linkedOf(row.symbol_id, null);
@@ -961,11 +960,10 @@ export class Verifier {
       // on which other units this check compiled, not on the change.
       const rank = (s) => (s === STATUS.UNRESOLVED ? RANK[STATUS.EXACT] : RANK[s]);
       if (!now_ || rank(now_.status) < rank(row.status)) out.push({ id: row.symbol_id, file: row.file, was: row.status, now: now_?.status ?? 'removed' });
-      // A peer-confirmed function whose compiled code moves away from the original was not seen by
-      // its reviewers. Closer to it is fine (a header layout fix in another unit): it keeps its
-      // confirmation, and the merge records the better score.
-      else if (row.confirmed && !revised.has(row.symbol_id) && now_.status === STATUS.MISMATCH && now_.score < row.score - 1e-4) {
-        out.push({ id: row.symbol_id, file: row.file, was: 'peer-confirmed', now: `changed (score ${(row.score * 100).toFixed(1)}% -> ${(now_.score * 100).toFixed(1)}%)` });
+      // Moving away from the original lowers the project's score, also for a revision of the
+      // function itself. Closer to it is fine: the merge records the better score.
+      else if (now_.status === STATUS.MISMATCH && now_.score < row.score - 1e-4) {
+        out.push({ id: row.symbol_id, file: row.file, was: row.confirmed ? 'peer-confirmed' : row.status, now: `changed (score ${(row.score * 100).toFixed(1)}% -> ${(now_.score * 100).toFixed(1)}%)` });
       }
     }
     return this.withoutHeaderCopies(out, results, files, new Set([...best].filter(([, b]) => b.linked).map(([id]) => id)));
@@ -1232,7 +1230,7 @@ export class Verifier {
     let withdrawn = 0;
     let addressOf;
     for (const a of attempts) {
-      const ev = this.evaluate({ check, rec, targetId: a.symbol_id, files: merged.files, changedHeaders, outside, revised: targets });
+      const ev = this.evaluate({ check, rec, targetId: a.symbol_id, files: merged.files, changedHeaders, outside });
       // Held but not written: no annotation for it anywhere in the submission. Not a failure; it
       // goes back to the author's claim. Also when main has code for it (verification compiles the
       // unit a function lives in): that code is not this submission's, and reviewers shown the
@@ -1333,7 +1331,7 @@ export class Verifier {
   }
 
   /** Routes a check result: rejected, needs_cleanup or in_review. */
-  evaluate({ check, rec, targetId, files, changedHeaders, outside = [], allowRegressions = false, revised = [targetId] }) {
+  evaluate({ check, rec, targetId, files, changedHeaders, outside = [], allowRegressions = false }) {
     const fileSet = new Set(Object.keys(files));
     const policy = this.project.matchPolicy;
     const feedback = { summary: '', warnings: [] };
@@ -1361,7 +1359,7 @@ export class Verifier {
     // (bestResults); by its best copy when that unit is unknown or was not compiled here.
     const best = bestResults(check, null, linkedLookup(this.store, this.project, check)).get(targetId) ?? bestResults(check).get(targetId);
     const target = best ? { ...best.f, file: best.unit } : undefined;
-    const regressions = failed.length || allowRegressions ? [] : this.regressions(check, files, new Map(), new Set([targetId, ...revised]));
+    const regressions = failed.length || allowRegressions ? [] : this.regressions(check, files);
 
     feedback.target = target ?? null;
     feedback.annotationErrors = annErrors;
