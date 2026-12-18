@@ -10,12 +10,14 @@ Discord receives metadata key `credits` as a decimal string, type **2 / INTEGER_
 
 | Hierarchy, highest first | Credits requirement | Color | Display separately |
 | --- | ---: | --- | --- |
+| Arch Angeling | >= 100,000 | `#00D2D3` | Yes |
+| Ghostring | >= 50,000 | `#A29BFE` | Yes |
 | Angeling | >= 10,000 | `#F1C40F` | Yes |
 | Deviling | >= 5,000 | `#9B59B6` | Yes |
 | Metaling | >= 400 | `#74B9FF` | Yes |
 | Poring | >= 50 | `#FF7675` | Yes |
 
-These are independent lower-bound requirements, **not exclusive tiers**. A person with 10,000 credits is eligible for all four. Discord users must claim eligible roles through the server’s Linked Roles menu; this service does not automatically pick their highest tier or remove their lower-tier memberships. Role hierarchy determines the displayed name color among their assigned roles, subject to any higher unrelated role.
+These are independent lower-bound requirements, **not exclusive tiers**. A person with 100,000 credits is eligible for all six. Discord users must claim eligible roles through the server’s Linked Roles menu; this service does not automatically pick their highest tier or remove their lower-tier memberships. Role hierarchy determines the displayed name color among their assigned roles, subject to any higher unrelated role.
 
 ## Credentials and public HTTPS
 
@@ -95,7 +97,7 @@ node --env-file=.env server.mjs
 
 ## One-time Discord setup CLI
 
-A bot user/application installation is needed for the application to appear as a verification method in the target guild; **no bot daemon or gateway connection is run**. Create the bot in the same Discord application and install it in the target guild. If using optional role provisioning, grant **Manage Roles**, not Administrator, and place the bot’s role above all four contribution roles. No privileged gateway intents are required.
+A bot user/application installation is needed for the application to appear as a verification method in the target guild; **no bot daemon or gateway connection is run**. Create the bot in the same Discord application and install it in the target guild. If using optional role provisioning, grant **Manage Roles**, not Administrator, and place the bot’s role above all six contribution roles. No privileged gateway intents are required.
 
 Store `DISCORD_CLIENT_ID` and the bot token as `DISCORD_BOT_TOKEN` in a separate ignored `.env.setup`, restricted to the administrator. Set `DISCORD_GUILD_ID` there or pass `--guild`. The runtime Compose service does **not** receive the bot token. The CLI verifies that the token belongs to the configured application before modifying anything.
 
@@ -106,7 +108,7 @@ First inspect a read-only plan, then apply it deliberately:
 node --env-file=.env.setup setup.mjs
 node --env-file=.env.setup setup.mjs --apply
 
-# Also create/update the four named guild roles and order them.
+# Also create/update the six named guild roles and order them.
 node --env-file=.env.setup setup.mjs --roles --guild YOUR_GUILD_ID
 node --env-file=.env.setup setup.mjs --roles --guild YOUR_GUILD_ID --apply
 ```
@@ -116,7 +118,7 @@ Replace `YOUR_GUILD_ID` with the real guild ID before running. Without `--apply`
 - New roles have zero additional permissions and are not mentionable.
 - Existing, uniquely named tier roles keep their permissions, mentionability and other unrelated fields; only exact color and `hoist=true` change.
 - Duplicate tier names, managed roles, roles at/above the bot, and roles held by the bot are rejected instead of guessing. Equal numeric positions are normal: Discord breaks ties by snowflake ID, with older roles above newer roles. This full ordering is used for both permission checks and tier placement.
-- The four tier roles are ordered **Angeling > Deviling > Metaling > Poring** within the hierarchy slots they occupy. A newly created group already in that order needs no position update, even if all tiers and the bot report position 1. When ordering is necessary, only tier IDs are sent with their desired hierarchy ranks; unrelated role fields and their relative order are preserved, though Discord may renumber positions. The CLI does not move unrelated roles into a different relative order, raise tiers above their existing group of hierarchy slots or alter memberships.
+- The six tier roles are ordered **Arch Angeling > Ghostring > Angeling > Deviling > Metaling > Poring** within the hierarchy slots they occupy. A newly created group already in that order needs no position update, even if all tiers and the bot report position 1. When ordering is necessary, only tier IDs are sent with their desired hierarchy ranks; unrelated role fields and their relative order are preserved, though Discord may renumber positions. The CLI does not move unrelated roles into a different relative order, raise tiers above their existing group of hierarchy slots or alter memberships.
 - Metadata updates preserve other keys and refuse to exceed Discord’s five-record limit. No unrelated metadata record is deleted.
 
 Discord setup is not transactional across API calls. On a network error or rate limit the CLI stops with a sanitized error; inspect the partial result, wait as appropriate and rerun the plan/apply sequence. Existing roles are reused by their unique exact names. Keep the bot installed for the verification integration, but do not retain its setup token in the service environment.

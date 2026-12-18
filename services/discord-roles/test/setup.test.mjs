@@ -9,7 +9,7 @@ const BOT_ROLE = '423456789012345678';
 const TOKEN = 'private-bot-token';
 
 const LIVE_BOT_ROLE = '1565746172428030236';
-const LIVE_TIER_IDS = ['1565747151047364749', '1565747152305524746', '1565747153287127110', '1565747154423775303'];
+const LIVE_TIER_IDS = ['1565747151047364749', '1565747152305524746', '1565747153287127110', '1565747154423775303', '1565747155000000000', '1565747156000000000'];
 
 function hierarchy(roles) {
   return roles.toSorted((left, right) => right.position - left.position || (BigInt(left.id) < BigInt(right.id) ? -1 : BigInt(left.id) > BigInt(right.id) ? 1 : 0));
@@ -83,19 +83,19 @@ test('setup limits guild edits to exact color, hoist and tier-only hierarchy cha
   const { position: moderatorPosition, ...moderatorBefore } = f.roles.find((role) => role.name === 'Moderator');
   await f.run(['--apply', '--roles', '--guild', GUILD]);
   const updates = f.calls.filter((call) => call.method === 'PATCH' && call.route.includes('/roles/'));
-  assert.equal(updates.length, 4);
+  assert.equal(updates.length, TIERS.length);
   for (let index = 0; index < TIERS.length; index++) {
     assert.deepEqual(updates[index].body, { colors: { primary_color: TIERS[index].color, secondary_color: null, tertiary_color: null }, hoist: true });
     const role = f.roles.find((item) => item.name === TIERS[index].name);
     assert.equal(role.permissions, '1024');
     assert.equal(role.mentionable, true);
-    assert.equal(role.position, 4 - index);
+    assert.equal(role.position, TIERS.length - index);
   }
   const { position: updatedPosition, ...moderatorAfter } = f.roles.find((role) => role.name === 'Moderator');
   assert.deepEqual(moderatorAfter, moderatorBefore);
-  assert.ok(updatedPosition > f.roles.find((role) => role.name === 'Angeling').position);
+  assert.ok(updatedPosition > f.roles.find((role) => role.name === TIERS[0].name).position);
   const order = f.calls.find((call) => call.method === 'PATCH' && call.route.endsWith('/roles'));
-  assert.equal(order.body.length, 4);
+  assert.equal(order.body.length, TIERS.length);
   assert.ok(order.body.every((entry) => entry.id.startsWith('62345678901234567')));
   assert.ok(!f.calls.some((call) => call.method !== 'GET' && call.route.includes('/members/')));
 });
@@ -105,7 +105,7 @@ test('new roles have no added permissions or mentionability', async () => {
   const f = fixture({ roles: initial.roles.filter((role) => !TIERS.some((tier) => tier.name === role.name)) });
   await f.run(['--apply', '--roles', '--guild', GUILD]);
   const creates = f.calls.filter((call) => call.method === 'POST');
-  assert.equal(creates.length, 4);
+  assert.equal(creates.length, TIERS.length);
   for (const call of creates) {
     assert.equal(call.body.permissions, '0');
     assert.equal(call.body.mentionable, false);
@@ -135,13 +135,13 @@ test('new roles sharing position 1 with an older bot already have the correct Di
     { id: LIVE_BOT_ROLE, name: 'Integration', position: 1, permissions: String(1 << 28), managed: true },
   ] });
   await f.run(['--apply', '--roles', '--guild', GUILD]);
-  assert.equal(f.calls.filter((call) => call.method === 'POST').length, 4);
+  assert.equal(f.calls.filter((call) => call.method === 'POST').length, TIERS.length);
   assert.ok(f.roles.filter((role) => role.id !== GUILD).every((role) => role.position === 1));
   assert.deepEqual(hierarchy(f.roles).map((role) => role.name), ['Integration', ...TIERS.map((tier) => tier.name), '@everyone']);
   assert.ok(!f.calls.some((call) => call.method === 'PATCH' && call.route.endsWith('/roles')));
   const writesBefore = f.calls.filter((call) => call.method !== 'GET').length;
   await f.run(['--apply', '--roles', '--guild', GUILD]);
-  assert.equal(f.calls.filter((call) => call.method === 'POST').length, 4);
+  assert.equal(f.calls.filter((call) => call.method === 'POST').length, TIERS.length);
   assert.equal(f.calls.filter((call) => call.method !== 'GET').length, writesBefore);
 });
 
@@ -151,18 +151,20 @@ test('tied tier roles reorder by hierarchy ranks while unrelated roles retain th
     { id: LIVE_BOT_ROLE, name: 'Integration', position: 1, permissions: String(1 << 28), managed: true },
     { id: '1565747151500000000', name: 'Unrelated A', position: 1, permissions: '1024', color: 34, hoist: false },
     { id: '1565747153500000000', name: 'Unrelated B', position: 1, permissions: '2048', color: 56, hoist: true },
-    ...TIERS.map((tier, index) => ({ id: LIVE_TIER_IDS[3 - index], name: tier.name, position: 1, permissions: '0', color: tier.color, hoist: true })),
+    ...TIERS.map((tier, index) => ({ id: LIVE_TIER_IDS[TIERS.length - 1 - index], name: tier.name, position: 1, permissions: '0', color: tier.color, hoist: true })),
   ] });
   const unrelatedBefore = f.roles.filter((role) => role.name.startsWith('Unrelated')).map(({ position, ...role }) => role);
   await f.run(['--apply', '--roles', '--guild', GUILD]);
   const ordering = f.calls.find((call) => call.method === 'PATCH' && call.route.endsWith('/roles'));
   assert.deepEqual(ordering.body, [
-    { id: LIVE_TIER_IDS[3], position: 6 },
-    { id: LIVE_TIER_IDS[2], position: 4 },
-    { id: LIVE_TIER_IDS[1], position: 3 },
+    { id: LIVE_TIER_IDS[5], position: 8 },
+    { id: LIVE_TIER_IDS[4], position: 6 },
+    { id: LIVE_TIER_IDS[3], position: 5 },
+    { id: LIVE_TIER_IDS[2], position: 3 },
+    { id: LIVE_TIER_IDS[1], position: 2 },
     { id: LIVE_TIER_IDS[0], position: 1 },
   ]);
-  assert.deepEqual(hierarchy(f.roles).map((role) => role.name), ['Integration', 'Angeling', 'Unrelated A', 'Deviling', 'Metaling', 'Unrelated B', 'Poring', '@everyone']);
+  assert.deepEqual(hierarchy(f.roles).map((role) => role.name), ['Integration', 'Arch Angeling', 'Unrelated A', 'Ghostring', 'Angeling', 'Unrelated B', 'Deviling', 'Metaling', 'Poring', '@everyone']);
   assert.deepEqual(f.roles.filter((role) => role.name.startsWith('Unrelated')).map(({ position, ...role }) => role), unrelatedBefore);
 });
 

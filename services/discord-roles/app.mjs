@@ -6,6 +6,8 @@ const LOGIN = '__Host-clank_roles_login';
 const STATE = '__Host-clank_roles_state';
 const TOKEN = /^[A-Za-z0-9_-]{32,128}$/;
 const TIER_ROWS = [
+  ['Arch Angeling', '100000'],
+  ['Ghostring', '50000'],
   ['Angeling', '10000'],
   ['Deviling', '5000'],
   ['Metaling', '400'],

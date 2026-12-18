@@ -3,6 +3,8 @@ import { pathToFileURL } from 'node:url';
 
 export const METADATA = Object.freeze({ type: 2, key: 'credits', name: 'Credits', description: 'Lifetime contribution credits on rodecomp.online' });
 export const TIERS = Object.freeze([
+  { name: 'Arch Angeling', minimum: 100000, color: 0x00D2D3 },
+  { name: 'Ghostring', minimum: 50000, color: 0xA29BFE },
   { name: 'Angeling', minimum: 10000, color: 0xF1C40F },
   { name: 'Deviling', minimum: 5000, color: 0x9B59B6 },
   { name: 'Metaling', minimum: 400, color: 0x74B9FF },
@@ -89,7 +91,7 @@ export async function runSetup({ env = process.env, args = process.argv.slice(2)
       const tier = TIERS[index];
       log(`${targetRoles[index] ? 'Update' : 'Create'} ${tier.name}: #${tier.color.toString(16).toUpperCase().padStart(6, '0')}, hoist=true; manual Linked Roles requirement Credits >= ${tier.minimum}.`);
     }
-    log('Order only these tier roles in their occupied hierarchy slots: Angeling > Deviling > Metaling > Poring. Preserve other role fields and unrelated role relative order.');
+    log(`Order only these tier roles in their occupied hierarchy slots: ${TIERS.map((tier) => tier.name).join(' > ')}. Preserve other role fields and unrelated role relative order.`);
   }
   if (!values.apply) { log('No changes made. Add --apply to write this configuration.'); return; }
   if (changeMetadata) await api('PUT', `/applications/${appId}/role-connections/metadata`, desiredMetadata);
