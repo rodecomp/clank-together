@@ -1,0 +1,16 @@
+# VC9 (cl.exe 15.00) under wibo, for a project's secondary "vc90" toolchain
+# (compile.json shapeToolchains; rodecomp: ragnarok-vc90).
+#
+# Reuses rodecomp/compiler:v142-wibo-glibc (wibo, /opt/td/env.sh) and adds the VC9 kit.
+# The Microsoft compiler is NOT redistributable: the build context holds the server's
+# packed kit, <data>/toolchain/<name>/toolchain.tar.gz (td-server toolchain pack --name),
+# whose top directory "toolchain/" contains VC/ and WinSDK/.
+#
+# Build:  docker build -f toolchain/vc90/Dockerfile.wibo -t rodecomp/compiler:vc90-wibo <dir with toolchain.tar.gz>
+# server.json runners["ragnarok-vc90"]: image "rodecomp/compiler:vc90-wibo", wine "wibo",
+# toolchainRoot "Z:\\opt\\vc90". Reference the image by tag: an image kept only by ID is
+# removed by `docker image prune`.
+FROM rodecomp/compiler:v142-wibo-glibc
+ADD toolchain.tar.gz /opt/vc90-unpack/
+RUN mv /opt/vc90-unpack/toolchain /opt/vc90 && rmdir /opt/vc90-unpack && chmod -R a+rX /opt/vc90
+WORKDIR /job
