@@ -226,6 +226,7 @@ export class Maintenance {
       `Maintenance: ${summary}\n\nBatch #${batch.id} by ${author}: ${forced ? `forced by an admin (${regressions.length} lower score(s), ${changed.length} changed function(s))` : "no function's compiled code changes"}; checked with ${check.units.length} compiled unit(s)` +
       `${changedHeaders.length ? `, including every includer of ${changedHeaders.join(', ')}` : ''}.\n${grown ? `Adds to the build: ${grown.added.join(', ')}\n` : ''}` +
       `${Object.values(merged.files).some((c) => c === null) ? `Deletes: ${Object.keys(merged.files).filter((f) => merged.files[f] === null).join(', ')}\n` : ''}`;
+    const head = this.repo.head();
     const commit = this.repo.commitFiles(filesToCommit, message, `${author} <${author.replace(/[^A-Za-z0-9_.-]/g, '_')}@users.clank-together.invalid>`);
     if (listed) this.project.compile.units = listed.units;
     for (const unit of deletedUnits) this.store.run('DELETE FROM unit_deps WHERE unit = ?', unit);
@@ -246,7 +247,8 @@ export class Maintenance {
     this.merger.afterCommit(commit);
     this.log.info(`merged maintenance batch ${batch.id} as ${commit.slice(0, 10)}${forced ? ' (forced)' : ''}`);
     await this.merger.remeasureUnresolved(check, `maintenance-${batch.id}`);
-    return { state: 'merged', commit, result: { units: check.units.length, changedHeaders, ...(forced && { forced: true, regressions, changedFunctions: changed.slice(0, 200) }) } };
+    const mergeDisposition = commit === head ? 'already_on_main' : 'created_commit';
+    return { state: 'merged', commit, result: { mergeDisposition, units: check.units.length, changedHeaders, ...(forced && { forced: true, regressions, changedFunctions: changed.slice(0, 200) }) } };
   }
 
   /** Whether the batch was cancelled (td cancel) while it was being verified. */

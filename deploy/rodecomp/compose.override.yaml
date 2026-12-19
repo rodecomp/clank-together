@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:atomic-split-7b94491
+    image: rodecomp/server:merge-provenance-283d734
   worker:
-    image: rodecomp/server:atomic-split-7b94491
+    image: rodecomp/server:merge-provenance-283d734

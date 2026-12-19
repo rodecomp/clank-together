@@ -1410,6 +1410,10 @@ test('split: the approved part of a batch merges while the rest waits for review
   const rest = ctx.store.get('SELECT * FROM batches WHERE id = ?', s.body.batchId);
   assert.equal(rest.state, 'open');
   assert.equal(rest.base_commit, head1);
+  const child = await batchState(ctx.store.get(`SELECT id FROM batches WHERE merged_commit = ?`, head1).id);
+  assert.equal(child.createdCommit, true);
+  assert.equal(child.mergeDisposition, 'created_commit');
+  assert.equal((await batchState(rest.id)).createdCommit, null);
   assert.equal(JSON.parse(rest.files_json)['src/split.cpp'], source);
 
   // D passes review later (five "same", no human step) and merges on top.
@@ -1923,6 +1927,17 @@ test('maintenance batches: maintainers only; merge when no compiled code changes
     const done = await settle(ok.body.batchId, maintainer);
     assert.equal(done.state, 'merged', JSON.stringify(done));
     assert.equal(done.kind, 'maintenance');
+    assert.equal(done.createdCommit, true);
+    assert.equal(done.mergeDisposition, 'created_commit');
+    assert.equal(done.mergedCommit, ctx.repo.head());
+    const repeat = await submit(maintainer, added);
+    const unchanged = await settle(repeat.body.batchId, maintainer);
+    assert.equal(unchanged.mergedCommit, done.mergedCommit);
+    assert.equal(unchanged.createdCommit, false);
+    assert.equal(unchanged.mergeDisposition, 'already_on_main');
+    const list = (await call('GET', '/api/batches?author=mtmaint', null, maintainer)).body;
+    assert.equal(list.find((b) => b.id === unchanged.id).createdCommit, false);
+    assert.equal(list.find((b) => b.id === done.id).mergeDisposition, 'created_commit');
     assert.equal(ctx.repo.show('HEAD', 'src/owner.cpp'), added['src/owner.cpp']);
 
     // Reaching the same address under another name changes names, not code: it merges.

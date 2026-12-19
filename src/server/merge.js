@@ -537,7 +537,10 @@ export class Merger {
         this.store.run(`UPDATE tasks SET state = 'done', lease_user = NULL, updated_at = ? WHERE id = ?`, now(), a.task_id);
         retireSentBack(this.store, a.task_id, `${a.symbol_id} was merged by batch ${batch.id} (${commit.slice(0, 10)}); this attempt is no longer needed`);
       }
-      this.store.run(`UPDATE batches SET state = 'merged', merged_commit = ? WHERE id = ?`, commit, batch.id);
+      this.store.run(
+        `UPDATE batches SET state = 'merged', merged_commit = ?, result_json = json_set(COALESCE(result_json, '{}'), '$.mergeDisposition', ?) WHERE id = ?`,
+        commit, commit === head ? 'already_on_main' : 'created_commit', batch.id,
+      );
       this.store.run('DELETE FROM batch_checks WHERE batch_id = ?', batch.id);
       // Merged although a peer said "different": kept for a human to look at later.
       for (const a of attempts) {

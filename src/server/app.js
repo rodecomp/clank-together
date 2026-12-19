@@ -674,6 +674,16 @@ export function createApp(ctx) {
     return guided(r);
   });
 
+  function mergeInfo(batch, result) {
+    // Older merges recorded HEAD even when no commit was created.
+    const mergeDisposition = result.mergeDisposition ?? null;
+    return {
+      mergedCommit: batch.merged_commit,
+      mergeDisposition,
+      createdCommit: mergeDisposition === null ? null : mergeDisposition === 'created_commit',
+    };
+  }
+
   // Every batch, newest first: the website's Batches page, so batches sent back at a gate are visible too.
   router.on('GET', '/api/batches', ({ req, query }) => {
     auth(req);
@@ -720,7 +730,7 @@ export function createApp(ctx) {
         state: b.state,
         createdAt: b.created_at,
         finishedAt: b.finished_at,
-        mergedCommit: b.merged_commit,
+        ...mergeInfo(b, result),
         notes: b.notes,
         returned: result.returned ?? null,
         mergeFailure: result.mergeFailure ?? null,
@@ -745,7 +755,7 @@ export function createApp(ctx) {
       state: b.state,
       ...(b.kind === 'maintenance' && { result: result }),
       baseCommit: b.base_commit,
-      mergedCommit: b.merged_commit,
+      ...mergeInfo(b, result),
       notes: b.notes,
       createdAt: b.created_at,
       finishedAt: b.finished_at,
