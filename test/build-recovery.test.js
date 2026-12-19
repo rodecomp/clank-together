@@ -22,7 +22,7 @@ function fixture(t) {
   `);
   const store = { get: (sql, ...args) => db.prepare(sql).get(...args), all: (sql, ...args) => db.prepare(sql).all(...args),
     run: (sql, ...args) => db.prepare(sql).run(...args), tx: (fn) => fn(), event() {} };
-  store.run('INSERT INTO batches (id, user_id, base_commit, files_json, result_json, state) VALUES (1, 1, ?, ?, ?, ?)', 'head', JSON.stringify(files), JSON.stringify({ splitKeepCode: true }), 'verifying');
+  store.run('INSERT INTO batches (id, user_id, base_commit, files_json, result_json, state) VALUES (1, 1, ?, ?, ?, ?)', 'head', JSON.stringify(files), '{}', 'verifying');
   const repo = { head: () => 'head', size: () => 100, trackedPaths: () => new Set(Object.keys(files)), isAncestor: () => true,
     mergeOntoHead: () => ({ files, conflicts: [] }), show: () => files['src/a.cpp'], showMany: (_commit, paths) => new Map(paths.map((p) => [p, files['src/a.cpp']])),
     commitFiles: () => assert.fail('must not commit') };
@@ -46,6 +46,7 @@ test('failed candidate skips baseline discovery and evaluation does not invent r
 
 test('verification timeout preserves author evidence and cleanup count, then retry clears diagnostic', async (t) => {
   const f = fixture(t);
+  f.store.run(`UPDATE batches SET result_json = '{"noSplit":"shared code"}'`);
   f.verifier.refreshBaselines = () => assert.fail('no baseline after timeout');
   await f.verifier.verifyBatch(f.batch());
   assert.equal(f.batch().state, 'queued');
@@ -58,7 +59,29 @@ test('verification timeout preserves author evidence and cleanup count, then ret
   assert.equal(JSON.parse(f.store.get('SELECT result_json FROM attempts WHERE id = 1').result_json).approvedEvidence, true);
   clearBuildRetry(f.store, 1);
   assert.equal(JSON.parse(f.batch().result_json).buildRetry, undefined);
-  assert.equal(JSON.parse(f.batch().result_json).splitKeepCode, true);
+  assert.equal(JSON.parse(f.batch().result_json).noSplit, 'shared code');
+});
+
+test('an inseparable batch waits for all approvals after the first failed split', (t) => {
+  const f = fixture(t);
+  f.store.run(`UPDATE batches SET state = 'open', result_json = '{}'`);
+  f.store.run(`UPDATE attempts SET state = 'approved'`);
+  f.store.run(`INSERT INTO attempts VALUES (2, 2, 1, 1, 'peer_review', '{}')`);
+  f.merger.noSplit(f.batch(), 'shared code');
+  assert.equal(f.merger.next(), null);
+  f.store.run(`UPDATE attempts SET state = 'approved'`);
+  assert.equal(f.merger.next().whole, true);
+});
+
+test('a persisted legacy child returns its approval to the parent instead of merging', async (t) => {
+  const f = fixture(t);
+  f.store.run(`UPDATE batches SET state = 'open', result_json = '{"splitKeepCode":true}'`);
+  f.store.run(`INSERT INTO batches (id, state, result_json) VALUES (2, 'open', '{"splitFrom":1,"splitKeepCode":true}')`);
+  f.store.run(`UPDATE attempts SET batch_id = 2, state = 'approved'`);
+  await f.merger.merge(f.store.get('SELECT * FROM batches WHERE id = 2'));
+  assert.equal(f.store.get('SELECT state FROM batches WHERE id = 2').state, 'superseded');
+  assert.equal(f.store.get('SELECT batch_id FROM attempts WHERE id = 1').batch_id, 1);
+  assert.ok(JSON.parse(f.batch().result_json).noSplit);
 });
 
 test('ordinary candidate compiler error still routes cleanup without baseline work', async (t) => {

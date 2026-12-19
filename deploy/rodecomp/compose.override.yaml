@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:main-f128cf9
+    image: rodecomp/server:atomic-split-7b94491
   worker:
-    image: rodecomp/server:main-f128cf9
+    image: rodecomp/server:atomic-split-7b94491

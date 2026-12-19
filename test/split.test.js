@@ -49,20 +49,16 @@ test('an annotated declaration is a region of its own instead of stopping the sp
   assert.equal(out['a.cpp'], '// STUB: fn_00010\nvoid declared(int a);\n\n');
 });
 
-test('keepCode keeps the pending code and drops only its annotations', () => {
-  const text = '// FUNCTION: fn_00001\nint helper(int x) {\n  return x;\n}\n\n// FUNCTION: fn_00002\nint user() {\n  return helper(2);\n}\n';
-  const out = withoutFunctions({ 'a.cpp': text }, ['fn_00001'], () => 'int helper() {\n  return 1;\n}\n', { keepCode: true });
-  assert.equal(out['a.cpp'], 'int helper(int x) {\n  return x;\n}\n\n// FUNCTION: fn_00002\nint user() {\n  return helper(2);\n}\n');
-});
-
-test('keepCode leaves annotations that are already on main', () => {
-  const text = '// FUNCTION: fn_00001\nint helper(int x) {\n  return x;\n}\n\n// FUNCTION: fn_00002\nint user() {\n  return helper(2);\n}\n';
-  const base = '// FUNCTION: fn_00001\nint helper() {\n  return 1;\n}\n';
-  assert.equal(withoutFunctions({ 'a.cpp': text }, ['fn_00001'], () => base, { keepCode: true })['a.cpp'], text);
+test('a split restores a pending revision and removes rejected helpers alongside an approved function', () => {
+  const base = '// FUNCTION: fn_00001\nint f() { return 1; }\n';
+  const helper = '// FUNCTION: fn_00002\nint helper() { return 2; }\n';
+  const approved = '// FUNCTION: fn_00003\nint approved() { return 3; }\n';
+  const text = helper + base.replace('return 1;', 'return helper();') + approved;
+  const out = withoutFunctions({ 'a.cpp': text }, ['fn_00001', 'fn_00002'], () => base);
+  assert.equal(out['a.cpp'], base + approved);
 });
 
 test('an OFFSET line goes with the annotation it belongs to when a split drops it', () => {
   const text = 'int a() {\n  return 1;\n}\n\n// OFFSET: 0x00D51E60\n// FUNCTION: fn_00002\nint b() {\n  return 2;\n}\n';
-  assert.equal(withoutFunctions({ 'a.cpp': text }, ['fn_00002'], () => 'int a() {\n  return 1;\n}\n', { keepCode: true })['a.cpp'], 'int a() {\n  return 1;\n}\n\nint b() {\n  return 2;\n}\n');
   assert.equal(withoutFunctions({ 'a.cpp': text }, ['fn_00002'], () => null)['a.cpp'], 'int a() {\n  return 1;\n}\n\n');
 });
