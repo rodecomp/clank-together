@@ -84,14 +84,34 @@ export function inferShape(project, file) {
  * The build list with new units added (each with its inferred shape, or the one `shapes` gives: a
  * moved unit keeps its own), as the text the repository stores it in, or null when nothing is new.
  * `text` is the list as it is on main.
+ *
+ * The order of the list is the link order (linked.js), which maintainers arrange by hand, so listed
+ * units never move. A new unit goes right after the listed unit that sorts closest before it (first
+ * when none does); `after` (new unit -> listed unit or null) places one elsewhere: a moved unit
+ * takes the place it had.
  */
-export function addUnitsToCompileCommands(project, text, files, shapes = new Map()) {
+export function addUnitsToCompileCommands(project, text, files, shapes = new Map(), after = new Map()) {
   if (!project.compile?.units || text === null) return null;
   const doc = JSON.parse(text);
   const added = files.filter((f) => isUnit(f) && doc.units[f] === undefined && !/(^|\/)Win32\//.test(f));
   if (!added.length) return null;
-  for (const f of added) doc.units[f] = shapes.has(f) ? shapes.get(f) : inferShape({ compile: doc }, f);
-  doc.units = Object.fromEntries(Object.entries(doc.units).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  const listed = Object.keys(doc.units);
+  const placed = new Map();
+  for (const f of [...added].sort()) {
+    let anchor = null;
+    if (after.has(f) && (after.get(f) === null || doc.units[after.get(f)] !== undefined)) anchor = after.get(f);
+    else for (const u of listed) if (u < f && (anchor === null || u > anchor)) anchor = u;
+    if (!placed.has(anchor)) placed.set(anchor, []);
+    placed.get(anchor).push(f);
+  }
+  const shape = (f) => (shapes.has(f) ? shapes.get(f) : inferShape({ compile: doc }, f));
+  const units = {};
+  for (const f of placed.get(null) ?? []) units[f] = shape(f);
+  for (const u of listed) {
+    units[u] = doc.units[u];
+    for (const f of placed.get(u) ?? []) units[f] = shape(f);
+  }
+  doc.units = units;
   return { text: JSON.stringify(doc, null, 1), added, units: doc.units };
 }
 

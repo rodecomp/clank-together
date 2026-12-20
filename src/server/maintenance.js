@@ -218,7 +218,12 @@ export class Maintenance {
     const deletedUnits = Object.keys(merged.files).filter((f) => isUnit(f) && merged.files[f] === null);
     const shrunk = listFile && deletedUnits.length ? removeUnitsFromCompileCommands(this.project, this.repo.show(startHead, listFile), deletedUnits) : null;
     const movedShapes = new Map([...moves].map(([to, from]) => [to, listedBefore[from]]));
-    const grown = listFile ? addUnitsToCompileCommands(this.project, shrunk?.text ?? this.repo.show(startHead, listFile), Object.keys(merged.files).filter((f) => isUnit(f) && merged.files[f] !== null), movedShapes) : null;
+    const listedOrder = Object.keys(listedBefore ?? {});
+    const movedPlaces = new Map([...moves].map(([to, from]) => {
+      const before = listedOrder.slice(0, listedOrder.indexOf(from)).reverse().find((u) => merged.files[u] !== null);
+      return [to, before ?? null];
+    }));
+    const grown = listFile ? addUnitsToCompileCommands(this.project, shrunk?.text ?? this.repo.show(startHead, listFile), Object.keys(merged.files).filter((f) => isUnit(f) && merged.files[f] !== null), movedShapes, movedPlaces) : null;
     const listed = grown ?? shrunk;
     const filesToCommit = listed ? { ...merged.files, [listFile]: listed.text } : merged.files;
     const summary = String(batch.notes ?? '').split('\n')[0].slice(0, 120) || `${Object.keys(files).length} file(s)`;
