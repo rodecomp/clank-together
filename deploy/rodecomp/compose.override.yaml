@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:merge-provenance-283d734
+    image: rodecomp/server:link-order-31f1947
   worker:
-    image: rodecomp/server:merge-provenance-283d734
+    image: rodecomp/server:link-order-31f1947
