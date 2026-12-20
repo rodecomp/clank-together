@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:link-order-31f1947
+    image: rodecomp/server:container-log-6d28e49
   worker:
-    image: rodecomp/server:link-order-31f1947
+    image: rodecomp/server:container-log-6d28e49
