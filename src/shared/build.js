@@ -194,6 +194,22 @@ export async function compileUnits({ jobDir, units, project, runners, timeoutMs 
   return results;
 }
 
+// Why a unit failed when its own log cannot tell: the container's exit code and output (a full
+// disk, a missing image, a killed container) and the outputs a completed compile did not leave.
+function containerDiagnostics(r, status, base, wantPre) {
+  const lines = [];
+  if (r.code !== 0 && !r.timedOut) lines.push(`[compiler container exited with code ${r.code}]`);
+  const output = r.output.trim();
+  if (output && (r.code !== 0 || status !== 'failed')) lines.push(output);
+  if (status === 'complete') {
+    const missing = ['.obj', ...(wantPre ? ['.i'] : [])].filter((s) => !fs.existsSync(base + s));
+    if (missing.length) lines.push(`[compile completed without writing ${missing.join(', ')}]`);
+  } else if (status !== 'failed' && !r.timedOut) {
+    lines.push('[unit script did not finish]');
+  }
+  return lines.length ? '\n' + lines.join('\n') : '';
+}
+
 function clearOutputs(jobDir, file) {
   const base = path.join(jobDir, 'out', outputBase(file));
   for (const suffix of ['.obj', '.cod', '.i', '.status', '.log']) fs.rmSync(base + suffix, { force: true });
@@ -326,6 +342,7 @@ async function runDocker({ jobDir, list, project, toolchain, runner, named, time
       const log = (fs.existsSync(base + '.log') ? fs.readFileSync(base + '.log', 'utf8') : '') + (timedOut ? '\n[build timed out]' : '');
       results[i] = collect(jobDir, file, log, { completed: status === 'complete', timedOut, wantPre: pre });
       if (key && results[i].ok) cache.store(key, base, { includes: results[i].includes, log, hasPre: pre, root: roots.src, startedMs });
+      if (!results[i].ok) results[i].log += containerDiagnostics(r, status, base, pre);
     }
   }
   cache?.prune();

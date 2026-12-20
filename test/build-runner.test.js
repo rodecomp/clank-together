@@ -161,6 +161,21 @@ for (const mode of ['compile-timeout', 'pre-timeout', 'error', 'success']) {
   });
 }
 
+// A container that dies before any unit script runs (a full disk, a missing image) leaves no
+// unit log: the failure must still say why.
+test('Docker failure without unit output reports the container exit code and output', { skip: process.platform === 'win32' }, async (t) => {
+  const { dir, project } = fixture(t);
+  const docker = path.join(dir, 'docker');
+  fs.writeFileSync(docker, `#!/bin/sh\necho 'write /job/out: no space left on device' >&2\nexit 125\n`, { mode: 0o755 });
+  const [result] = await compileUnits({ jobDir: dir, units: ['a.cpp'], project, timeoutMs: 2000,
+    runners: { stub: { type: 'docker', docker, image: 'stub', jobs: 1 } } });
+  assert.equal(result.ok, false);
+  assert.equal(result.timedOut, false);
+  assert.match(result.log, /\[compiler container exited with code 125\]/);
+  assert.match(result.log, /no space left on device/);
+  assert.match(result.log, /\[unit script did not finish\]/);
+});
+
 test('timeout waits for asynchronous cancellation before returning', async () => {
   let cancelled = false;
   const result = await run(process.execPath, ['-e', 'setTimeout(() => {}, 200)'], {
