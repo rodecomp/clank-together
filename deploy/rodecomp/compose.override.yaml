@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:container-log-6d28e49
+    image: rodecomp/server:lnk-gate-73d9eb6
   worker:
-    image: rodecomp/server:container-log-6d28e49
+    image: rodecomp/server:lnk-gate-73d9eb6
