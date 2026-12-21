@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:lnk-gate-73d9eb6
+    image: rodecomp/server:pp-stdout-f91c08c
   worker:
-    image: rodecomp/server:lnk-gate-73d9eb6
+    image: rodecomp/server:pp-stdout-f91c08c
