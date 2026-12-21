@@ -99,7 +99,7 @@ export function resolveCompileRunner(runners, { toolchain, compiler, preprocessT
   if (!runner) throw new Error(`${file}: no runner configured for toolchain "${toolchain}"`);
   const { type, toolchainRoot: root } = runner;
   if (type !== 'docker' && type !== 'native' && type !== 'wine') throw new Error(`${file}: unknown compiler runner type "${type}" for toolchain "${toolchain}"`);
-  if (!compiler) return runner;
+  if (!compiler) return { ...runner, preprocessToStdout: runner.preprocessToStdout ?? preprocessToStdout };
 
   const relative = /^\$\{TC\}[\\/]([^:$\x00\r\n]+)$/.exec(compiler)?.[1].split(/[\\/]/);
   if (!relative || relative.some((part) => !part || /[. ]$/.test(part))) {

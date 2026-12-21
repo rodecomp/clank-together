@@ -182,7 +182,7 @@ export function unitSettings(project, file) {
       }
       return { cflags, toolchain, env: spec.env ?? {}, compiler: spec.compiler, preprocessToStdout: spec.preprocessToStdout === true };
     }
-    return { cflags, toolchain: project.toolchain, env: compile.env ?? {} };
+    return { cflags, toolchain: project.toolchain, env: compile.env ?? {}, preprocessToStdout: project.preprocessToStdout === true };
   }
   let cflags = project.cflags;
   let toolchain = project.toolchain;
@@ -192,7 +192,7 @@ export function unitSettings(project, file) {
       if (o.toolchain) toolchain = o.toolchain;
     }
   }
-  return { cflags, toolchain, env: {} };
+  return { cflags, toolchain, env: {}, preprocessToStdout: project.preprocessToStdout === true };
 }
 
 /** Repo-relative paths of all source files (forward slashes). */
