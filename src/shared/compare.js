@@ -287,7 +287,9 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
   const unannotated = [...objFns.keys()].filter((n) => !boundSymbols.has(n) && !isCompilerGenerated(n));
   // The external functions this object defines: the linker keeps the first object's copy (linked.js).
   const defined = [...objFns.values()].filter((f) => !f.isStatic).map((f) => f.name);
-  return { file, functions, folded, bindings: Object.fromEntries(bindings), inferred: dedupeInferred(inferred), unannotated, errors, defined };
+  // Of those, the ones defined once for the whole link: a second definition anywhere fails it (LNK2005).
+  const strong = [...objFns.values()].filter((f) => !f.isStatic && f.unique).map((f) => f.name);
+  return { file, functions, folded, bindings: Object.fromEntries(bindings), inferred: dedupeInferred(inferred), unannotated, errors, defined, strong };
 }
 
 /**

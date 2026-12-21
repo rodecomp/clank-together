@@ -28,13 +28,50 @@ export function storeUnitDefs(store, check) {
   let changed = false;
   for (const u of definingUnits(check)) {
     const now = new Set(u.defined);
-    const was = store.all('SELECT decorated FROM unit_defs WHERE unit = ?', u.file);
-    if (was.length === now.size && was.every((r) => now.has(r.decorated))) continue;
+    const strong = new Set(u.strong ?? []);
+    const was = store.all('SELECT decorated, strong FROM unit_defs WHERE unit = ?', u.file);
+    if (was.length === now.size && was.every((r) => now.has(r.decorated) && !!r.strong === strong.has(r.decorated))) continue;
     store.run('DELETE FROM unit_defs WHERE unit = ?', u.file);
-    for (const d of now) store.run('INSERT INTO unit_defs (unit, decorated) VALUES (?, ?)', u.file, d);
+    for (const d of now) store.run('INSERT INTO unit_defs (unit, decorated, strong) VALUES (?, ?, ?)', u.file, d, strong.has(d) ? 1 : 0);
     changed = true;
   }
   if (changed) bumpRevision(store);
+}
+
+/**
+ * Names the units `check` compiled would define a second time once linked with the rest of main
+ * (LNK2005): a name defined outside a COMDAT section in one unit and defined at all in another.
+ * Units the check compiled count with what they define now; every other unit with what main
+ * recorded; `gone` lists units the change deletes or moves away, which define nothing any more.
+ * Returns [{ decorated, units: [{ unit, strong }] }].
+ */
+export function duplicateDefinitions(store, check, gone = []) {
+  const fresh = definingUnits(check);
+  if (!fresh.length) return [];
+  const freshFiles = new Set([...fresh.map((u) => u.file), ...gone]);
+  const here = new Map();
+  for (const u of fresh) {
+    const strong = new Set(u.strong ?? []);
+    for (const d of u.defined) {
+      if (!here.has(d)) here.set(d, []);
+      here.get(d).push({ unit: u.file, strong: strong.has(d) });
+    }
+  }
+  const out = [];
+  for (const [decorated, mine] of here) {
+    const stored = store.all('SELECT unit, strong FROM unit_defs WHERE decorated = ?', decorated)
+      .filter((r) => !freshFiles.has(r.unit))
+      .map((r) => ({ unit: r.unit, strong: !!r.strong }));
+    const all = [...mine, ...stored];
+    if (all.length > 1 && all.some((d) => d.strong)) out.push({ decorated, units: all });
+  }
+  return out;
+}
+
+/** One line for a batch that would define names twice. */
+export function duplicateSummary(duplicates) {
+  const first = duplicates[0];
+  return `would not link: ${duplicates.length} function(s) defined in more than one unit (LNK2005), e.g. ${first.decorated} in ${first.units.map((d) => d.unit).join(' and ')}; make the definition inline, or declare the specialization where it is used`;
 }
 
 /** A unit main deleted defines nothing any more. */

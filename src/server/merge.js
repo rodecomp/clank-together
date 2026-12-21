@@ -8,7 +8,7 @@ import { reconcile } from '../shared/reconcile.js';
 import { returnBatch, batchAttempts, settleBatch, retireSentBack, finishMatched, LIVE_STATES, holdFor } from './batches.js';
 import { withoutFunctions, functionRegions } from './split.js';
 import { addUnitsToCompileCommands, isUnit } from '../shared/project.js';
-import { linkedLookup, storeUnitDefs } from './linked.js';
+import { duplicateDefinitions, duplicateSummary, linkedLookup, storeUnitDefs } from './linked.js';
 import { RANK, bestResults, keepsOwnerRecord, ownerLookup, BIG_BATCH, BUILD_READY, BuildRetryError, deferBuild, clearBuildRetry, boundAddresses, virtualizedSummary } from './verify.js';
 
 // Small merges may compile together. Broad-header merges drain both lanes before starting,
@@ -465,6 +465,8 @@ export class Merger {
     // Symbol corrections and target changes need not advance Git. Never commit analysis whose
     // comparison inputs changed while compilation or baseline checks were awaiting.
     if (this.verifier.inputsChanged(check, cacheSnapshot, merged.files)) return retry('comparison inputs changed while checking');
+    const duplicates = duplicateDefinitions(this.store, check, Object.keys(merged.files).filter((f) => isUnit(f) && merged.files[f] === null));
+    if (duplicates.length) return bounce(duplicateSummary(duplicates), { duplicateDefinitions: duplicates.slice(0, 50) });
     // Unnamed symbols can be registered while compiling without changing compiler analysis.
     // Reconcile their current addresses before any regression/evaluation/commit decision.
     for (const u of check.units) for (const f of u.functions) if (f.comparisonStatus) { f.status = f.comparisonStatus; delete f.conflictedReferences; }

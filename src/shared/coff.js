@@ -57,6 +57,7 @@ const IMAGE_SCN_CNT_INITIALIZED_DATA = 0x00000040;
 const IMAGE_SCN_MEM_READ = 0x40000000;
 const IMAGE_SCN_MEM_WRITE = 0x80000000;
 const IMAGE_SYM_DTYPE_FUNCTION = 0x20;
+const IMAGE_COMDAT_SELECT_NODUPLICATES = 1;
 
 // CodeView (C13) debug info, as /Z7 writes it into .debug$S.
 const CV_SIGNATURE_C13 = 4;
@@ -137,6 +138,12 @@ export class CoffObject {
         numAux,
       };
       this.symbols[i] = sym;
+      // A section's own symbol carries its COMDAT selection in the aux record (byte 14):
+      // 1 NODUPLICATES for an ordinary function under /Gy, 2 ANY for inline and template copies.
+      if (sym.storageClass === 3 && sym.value === 0 && numAux > 0 && sym.section > 0) {
+        const sec = this.sections[sym.section - 1];
+        if (sec?.isComdat && sec.name === sym.name && sec.selection === undefined) sec.selection = buf.readUInt8(o + symSize + 14);
+      }
       i += 1 + numAux;
     }
   }
@@ -187,7 +194,10 @@ export class CoffObject {
         const relocs = sec.relocs
           .filter((r) => r.offset >= s.value && r.offset < s.value + bytes.length)
           .map((r) => ({ offset: r.offset - s.value, type: r.type, ...relocInfo(this.machine, r.type), symbol: this.symbols[r.symbolIndex] }));
-        out.push({ name: s.name, section: secIndex, sectionName: sec.name, offset: s.value, bytes, relocs, isStatic: s.storageClass === 3 });
+        // Defined once for the whole link: outside any COMDAT, or in a NODUPLICATES one. A second
+        // definition of such a name in another object fails the link (LNK2005).
+        const unique = !sec.isComdat || sec.selection === IMAGE_COMDAT_SELECT_NODUPLICATES;
+        out.push({ name: s.name, section: secIndex, sectionName: sec.name, offset: s.value, bytes, relocs, isStatic: s.storageClass === 3, unique });
       });
     }
     return out;

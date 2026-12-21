@@ -209,9 +209,11 @@ CREATE INDEX IF NOT EXISTS unit_deps_header ON unit_deps(header);
 
 -- The external functions each unit of main defines (decorated names, from its compiled object):
 -- the linker keeps the copy of the first unit in compile.json order (linked.js).
+-- strong: defined outside a COMDAT section; any second definition of the name fails the link.
 CREATE TABLE IF NOT EXISTS unit_defs (
   unit TEXT NOT NULL,
   decorated TEXT NOT NULL,
+  strong INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (unit, decorated)
 );
 CREATE INDEX IF NOT EXISTS unit_defs_decorated ON unit_defs(decorated);
@@ -390,6 +392,7 @@ export class Store {
     // 1 when main's code is byte-identical and only references the original has no relocation for differ.
     this.addColumn('func_status', 'reloc_only', 'INTEGER NOT NULL DEFAULT 0');
     this.addColumn('func_status', 'our_size', 'INTEGER');
+    this.addColumn('unit_defs', 'strong', 'INTEGER NOT NULL DEFAULT 0');
     this.addColumn('func_status', 'differing_bytes', 'INTEGER');
     this.addColumn('func_status', 'failing_references', 'INTEGER');
     this.addColumn('func_status', 'comparison_json', 'TEXT');

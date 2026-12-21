@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Store } from '../src/server/db.js';
 import { Verifier, bestResults, keepsOwnerRecord } from '../src/server/verify.js';
-import { linkedOwners } from '../src/server/linked.js';
+import { duplicateDefinitions, linkedOwners } from '../src/server/linked.js';
 import { markCopies } from '../src/shared/check.js';
 import { reconcile } from '../src/shared/reconcile.js';
 
@@ -221,6 +221,35 @@ test('linked owner is the first defining unit in compile.json order', () => {
   const check = { units: [{ file: 'm.cpp', compiled: true, defined: [] }, { file: 'z.cpp', compiled: true, defined: ['?g'] }] };
   assert.equal(linkedOwners(store, project, check)('?f'), 'a.cpp');
   assert.equal(linkedOwners(store, project, check)('?g'), 'z.cpp');
+});
+
+test('a name defined outside a COMDAT and anywhere else would not link', () => {
+  // main: guild.cpp emits ?dtor as a COMDAT (an implicit template copy); old.cpp defines ?solo strongly.
+  const rows = [
+    { unit: 'guild.cpp', decorated: '?dtor', strong: 0 },
+    { unit: 'skills.cpp', decorated: '?dtor', strong: 0 },
+    { unit: 'old.cpp', decorated: '?solo', strong: 1 },
+  ];
+  const store = { all: (sql, d) => rows.filter((r) => r.decorated === d) };
+  const unit = (file, defined, strong = []) => ({ file, compiled: true, defined, strong });
+
+  // fn_48931's case: a non-inline explicit specialization next to the COMDAT copies elsewhere.
+  const dup = duplicateDefinitions(store, { units: [unit('store.cpp', ['?dtor'], ['?dtor'])] });
+  assert.deepEqual(dup.map((d) => [d.decorated, d.units.map((u) => u.unit).sort()]), [['?dtor', ['guild.cpp', 'skills.cpp', 'store.cpp']]]);
+
+  // COMDAT copies of one name in several units are what the linker folds: no conflict.
+  assert.deepEqual(duplicateDefinitions(store, { units: [unit('store.cpp', ['?dtor'])] }), []);
+
+  // A unit the check recompiled counts with what it defines now, not what main recorded.
+  assert.deepEqual(duplicateDefinitions(store, { units: [unit('old.cpp', []), unit('new.cpp', ['?solo'], ['?solo'])] }), []);
+
+  // Moving a strong definition to another unit without recompiling the first one: still twice.
+  assert.equal(duplicateDefinitions(store, { units: [unit('new.cpp', ['?solo'], ['?solo'])] }).length, 1);
+  // ...unless the change deletes (or moves away) that unit.
+  assert.deepEqual(duplicateDefinitions(store, { units: [unit('new.cpp', ['?solo'], ['?solo'])] }, ['old.cpp']), []);
+
+  // A strong definition alone is fine.
+  assert.deepEqual(duplicateDefinitions(store, { units: [unit('x.cpp', ['?only'], ['?only'])] }), []);
 });
 
 test('td check marks the rows of a non-linked unit as copies', () => {
