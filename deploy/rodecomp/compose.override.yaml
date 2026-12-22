@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:fn-retire-30292a1
+    image: rodecomp/server:companion-names-1c22728
   worker:
-    image: rodecomp/server:fn-retire-30292a1
+    image: rodecomp/server:companion-names-1c22728
