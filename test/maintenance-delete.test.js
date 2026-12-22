@@ -102,6 +102,14 @@ test('only maintenance lint accepts a deletion, and only of a tracked file', () 
   assert.match(lintSubmission({ 'src/gone.h': null }, { ...opts, allowDeletions: true })[0].message, /only a file main tracks/);
 });
 
+test('maintenance lint takes project configuration as JSON objects, and only the listed files', () => {
+  const opts = { allowedPaths: ['src/**'], configPaths: ['data/decomp.json'] };
+  assert.deepEqual(lintSubmission({ 'data/decomp.json': '{"allowedAsm": []}\n' }, opts), []);
+  assert.match(lintSubmission({ 'data/decomp.json': '{"allowedAsm": [' }, opts)[0].message, /invalid JSON/);
+  assert.match(lintSubmission({ 'data/decomp.json': '[]' }, opts)[0].message, /must be a JSON object/);
+  assert.match(lintSubmission({ 'data/other.json': '{}' }, opts)[0].message, /only C\/C\+\+ source/);
+});
+
 test('the compile overlay, annotation scan and includers drop a deleted file', (t) => {
   const { dir, repo } = repository(t);
   const jobDir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-delete-job-'));

@@ -319,8 +319,10 @@ export function invisibleCharErrors(file, text, baseText) {
  *   two are one file, so the second silently overwrites or never reaches the commit.
  *   unitPrelude / baseText: with a linkage prelude folder, extern template lines a submission adds
  *   to game source are refused (externTemplateErrors); baseText gives a file's text on main.
+ *   configPaths: project configuration files (maintenance batches only) that may be submitted as
+ *   JSON objects; they are checked for that shape, not as source.
  */
-export function lintSubmission(files, { allowedPaths, limits = {}, allowedPragmas, allowedAsm = null, baseSize = () => null, trackedPaths = [], allowDeletions = false, unitPrelude = null, baseText = null } = {}) {
+export function lintSubmission(files, { allowedPaths, configPaths = [], limits = {}, allowedPragmas, allowedAsm = null, baseSize = () => null, trackedPaths = [], allowDeletions = false, unitPrelude = null, baseText = null } = {}) {
   const L = { ...DEFAULT_LIMITS, ...limits };
   const errors = [];
   const entries = Object.entries(files ?? {});
@@ -344,6 +346,21 @@ export function lintSubmission(files, { allowedPaths, limits = {}, allowedPragma
     const twin = submittedFold.get(fold);
     if (twin !== undefined && twin !== n) errors.push({ file: n, message: `path differs only by letter case from ${twin} in the same submission` });
     submittedFold.set(fold, n);
+    if (configPaths.includes(n)) {
+      if (typeof content !== 'string') {
+        errors.push({ file: n, message: 'project configuration must be submitted as text' });
+        continue;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(content);
+      } catch (e) {
+        errors.push({ file: n, message: `invalid JSON: ${e.message}` });
+        continue;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) errors.push({ file: n, message: 'project configuration must be a JSON object' });
+      continue;
+    }
     if (!SOURCE_EXT.has(path.posix.extname(n).toLowerCase())) errors.push({ file: n, message: 'only C/C++ source and header files may be submitted' });
     if (!matchesAny(n, allowedPaths)) errors.push({ file: n, message: `path is not allowed for this task (allowed: ${allowedPaths.join(', ')})` });
     if (content === null && allowDeletions) {

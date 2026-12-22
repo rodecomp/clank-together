@@ -10,7 +10,7 @@ import { PEImage } from '../shared/pe.js';
 import { checkUnits, summarizeCheck, markCopies } from '../shared/check.js';
 import { reconcile } from '../shared/reconcile.js';
 import { lintSubmission, matchesAny } from '../shared/lint.js';
-import { isUnit, loadToolchainLock, scanAnnotations, unitSettings } from '../shared/project.js';
+import { isUnit, loadProject, loadToolchainLock, projectConfigPaths, scanAnnotations, unitSettings } from '../shared/project.js';
 import { hex } from '../shared/annotations.js';
 import { fillPlaceholders, resolveCompileRunner, run, unitPrelude } from '../shared/build.js';
 import { rememberServer } from './update.js';
@@ -441,7 +441,10 @@ export async function submitMaintenance(ws, files, { notes, force = false, delet
     if (!tracked.has(f)) throw new Error(`${f} is not tracked on main; nothing to delete`);
     contents[f] = null;
   }
-  const errors = lintSubmission(contents, { allowedPaths: [`${ws.project.sourceDirs[0]}/**`, ...ws.project.headerGlobs], limits: ws.project.lintLimits, allowedPragmas: ws.project.allowedPragmas, allowedAsm: ws.project.allowedAsm, baseSize: (f) => ws.size(f), trackedPaths: [...tracked], allowDeletions: true, unitPrelude: ws.project.unitPrelude, baseText: (f) => ws.show(f) });
+  // Configuration in the batch (admins): the gate runs under the configuration being submitted.
+  const configPaths = projectConfigPaths(ws.project);
+  const project = configPaths.some((f) => typeof contents[f] === 'string') ? loadProject(ws.dir, (f) => (typeof contents[f] === 'string' ? contents[f] : ws.show(f))) : ws.project;
+  const errors = lintSubmission(contents, { allowedPaths: [...project.sourceDirs.map((d) => `${d}/**`), ...project.headerGlobs], configPaths, limits: project.lintLimits, allowedPragmas: project.allowedPragmas, allowedAsm: project.allowedAsm, baseSize: (f) => ws.size(f), trackedPaths: [...tracked], allowDeletions: true, unitPrelude: project.unitPrelude, baseText: (f) => ws.show(f) });
   if (errors.length) {
     const e = new Error('submission fails the static gate:\n' + errors.map((x) => `  ${x.file ?? ''}${x.line ? ':' + x.line : ''} ${x.message}`).join('\n'));
     e.details = errors;

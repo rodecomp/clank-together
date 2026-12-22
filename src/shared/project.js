@@ -59,6 +59,11 @@ export function loadProject(repoDir, readFile = (file) => readProjectFile(repoDi
   return project;
 }
 
+/** Project configuration files an admin may change in a maintenance batch (maintenance.js). */
+export function projectConfigPaths(project) {
+  return ['data/decomp.json', project.compileCommands].filter(Boolean);
+}
+
 /**
  * The command shape a unit that is not in the build list yet gets: the one most units of its
  * folder use (or of the nearest parent folder that has units), else the most common one.
