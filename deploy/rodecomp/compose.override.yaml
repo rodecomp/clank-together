@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:companion-names-1c22728
+    image: rodecomp/server:cfg-maint-4ca5829
   worker:
-    image: rodecomp/server:companion-names-1c22728
+    image: rodecomp/server:cfg-maint-4ca5829
