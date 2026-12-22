@@ -76,6 +76,8 @@ async function activeUser(name, role = 'contributor') {
   await ctx.accounts.createUser(name, role, PASSWORD);
   return ctx.accounts.createApiToken(ctx.accounts.byName(name).id, 'test').token;
 }
+/** A browser session without the login route, whose limit per IP address the whole suite shares. */
+const sessionFor = async (name) => `td_session=${(await ctx.accounts.login(name, PASSWORD)).token}`;
 async function login(name, password = PASSWORD) {
   const r = await request('POST', '/api/login', { name, password });
   assert.equal(r.status, 200, JSON.stringify(r.body));
@@ -189,7 +191,7 @@ test('review rules: no self review, approval moves to merge queue', async () => 
   // Any contributor may read the queue in the browser, but deciding stays with reviewers.
   await activeUser('reader');
   // Directly through accounts: the HTTP login is rate limited, and later tests need its budget.
-  const contributor = `td_session=${(await ctx.accounts.login('reader', PASSWORD)).token}`;
+  const contributor = await sessionFor('reader');
   const seen = await request('GET', '/api/review/queue', null, { cookie: contributor });
   assert.equal(seen.status, 200);
   assert.ok(seen.body.some((q) => q.id === attemptId));
@@ -306,7 +308,6 @@ test('registration needs admin approval before anything works', async () => {
 
 test('auto approval is admin-controlled and affects only new registrations', async () => {
   await ctx.accounts.register('waiting_before_auto', PASSWORD);
-  const sessionFor = async (name) => `td_session=${(await ctx.accounts.login(name, PASSWORD)).token}`;
   const admin = await sessionFor('root');
   const contributor = await sessionFor('erin');
   const adminToken = ctx.accounts.createApiToken(ctx.accounts.byName('root').id, 'settings-test').token;
@@ -1369,7 +1370,7 @@ test('split: the approved part of a batch merges while the rest waits for review
   const peers = [];
   for (let i = 1; i <= 5; i++) peers.push(await activeUser(`speer${i}`));
   await ctx.accounts.createUser('sreviewer', 'reviewer', PASSWORD);
-  const reviewer = await login('sreviewer');
+  const reviewer = await sessionFor('sreviewer');
   delete ctx.merger.pump;
 
   const v = ctx.store.currentVersion();
@@ -1489,7 +1490,7 @@ test('batches: one compile, auto-approval, peer review, one function sent back, 
   const peers = [];
   for (let i = 1; i <= 5; i++) peers.push(await activeUser(`bpeer${i}`));
   await ctx.accounts.createUser('breviewer', 'reviewer', PASSWORD);
-  const reviewer = await login('breviewer');
+  const reviewer = await sessionFor('breviewer');
   delete ctx.merger.pump; // an earlier test stubbed it on the instance; use the real one here
 
   // Two fresh functions in one unit.
@@ -1857,7 +1858,7 @@ test('revisions: merged functions of a claimed region are reviewed again; the ta
 
 test('admin: a done task is reopened only with force, and then as open', async () => {
   await ctx.accounts.createUser('rvadmin', 'admin', PASSWORD);
-  const cookie = await login('rvadmin');
+  const cookie = await sessionFor('rvadmin');
   const done = ctx.store.get(`SELECT id FROM tasks WHERE state = 'done' LIMIT 1`);
   const plain = await request('POST', `/api/admin/tasks/${done.id}`, { state: 'open' }, { cookie });
   assert.equal(plain.body.state, 'done');
@@ -1868,7 +1869,7 @@ test('admin: a done task is reopened only with force, and then as open', async (
 
 test('admin: a skipped task with a merged skip attempt reopens as open', async () => {
   await ctx.accounts.createUser('rvadminskip', 'admin', PASSWORD);
-  const cookie = await login('rvadminskip');
+  const cookie = await sessionFor('rvadminskip');
   const t = ctx.store.get(`SELECT id, state, best_attempt FROM tasks WHERE state = 'open' LIMIT 1`);
   ctx.store.run(`UPDATE tasks SET state = 'skipped', best_attempt = 1 WHERE id = ?`, t.id);
   const res = await request('POST', `/api/admin/tasks/${t.id}`, { state: 'open' }, { cookie });
@@ -2149,7 +2150,7 @@ test('credits: merged work and agreeing reviews pay once; games book bet and pay
   assert.equal(ctx.store.get(`SELECT amount FROM credit_ledger WHERE ref = ? AND reason = 'identical'`, `attempt:${bigAttempt}`).amount, 50, '1024 bytes pays x4, one earlier sent-back attempt x1.25');
   assert.equal(ctx.store.get(`SELECT amount FROM credit_ledger WHERE ref = ? AND reason = 'submitted'`, `attempt:${bigAttempt}`).amount, 4, 'the submission scales with size only');
 
-  const cookie = await login('crauthor');
+  const cookie = await sessionFor('crauthor');
   const play = (game, body) => request('POST', `/api/games/${game}`, body, { cookie });
   assert.equal((await play('coinflip', { bet: 100, side: 'heads' })).status, 409, 'cannot bet more than the balance');
   assert.equal((await play('coinflip', { bet: 3, side: 'edge' })).status, 400);
@@ -2170,7 +2171,7 @@ test('credits: merged work and agreeing reviews pay once; games book bet and pay
 
 test('deleting an account: kept as deleted_<id> when it has work, removed otherwise', async () => {
   await ctx.accounts.createUser('deladmin', 'admin', PASSWORD);
-  const admin = await login('deladmin');
+  const admin = await sessionFor('deladmin');
   await activeUser('delworker');
   await activeUser('delidle');
   const worker = ctx.accounts.byName('delworker');
@@ -2297,7 +2298,7 @@ test('authors whose work peers keep sending back are limited, then paused; trust
   assert.equal(claim.status, 429);
 
   await ctx.accounts.createUser('qaadmin', 'admin', PASSWORD);
-  const admin = await login('qaadmin');
+  const admin = await sessionFor('qaadmin');
   assert.equal((await request('POST', '/api/admin/users/qaauthor/submit-trusted', {}, { cookie: admin })).status, 200);
   assert.equal(ctx.quality.of(author.id).level, 'ok', 'trusted accounts are never limited');
   assert.equal((await request('POST', '/api/admin/users/qaauthor/submit-paused', {}, { cookie: admin })).status, 200);
@@ -2336,7 +2337,7 @@ test('each agent (token) is judged on its own; the owner resets one agent once a
   assert.equal((await call('GET', '/api/me/quality', null, other)).body.level, 'ok', 'the account\'s other agent is not held up');
   assert.equal((await call('POST', '/api/me/quality/reset', { tokenId: tid }, token)).status, 403, 'the person resets, not the agent token');
 
-  const cookie = await login('rsauthor');
+  const cookie = await sessionFor('rsauthor');
   const overview = (await request('GET', '/api/me/quality', null, { cookie })).body;
   assert.deepEqual(overview.tokens.map((t) => [t.tokenId, t.level]).sort(), [[tid, 'limited'], [otherTid, 'ok']].sort());
   const r = await request('POST', '/api/me/quality/reset', { tokenId: tid }, { cookie });
