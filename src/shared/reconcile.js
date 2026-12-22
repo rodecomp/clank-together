@@ -13,7 +13,8 @@ import { REACH, reachVerdict } from './reach.js';
  * @param {Map<string,object>} symbols       ID -> symbol (with addr for the current version)
  * @param {import('./pe.js').PEImage} [pe]   the original: a reference through a thunk or to an
  *                                           EH-only copy of a named function is not a conflict
- * @returns {{learned: Array<{decorated, id, addr}>, unknown: Array<{decorated, addr}>, conflicts: string[]}}
+ * @returns {{learned: Array<{decorated, id, addr}>, renamed: Array<{decorated, old, id, addr}>, unknown: Array<{decorated, addr}>, conflicts: string[]}}
+ *          renamed: compiler-generated names main no longer emits, and what they are called now
  */
 export function reconcile(check, symbols, pe = null) {
   const byAddr = new Map();
@@ -27,17 +28,22 @@ export function reconcile(check, symbols, pe = null) {
   const sizeAt = (addr) => sizes.get(addr) ?? null;
 
   const claims = new Map(); // decorated -> addr
+  const renames = new Map(); // decorated -> the stored name it replaces (compare.js)
   const conflicts = [];
   for (const u of check.units) {
     for (const [decorated, id] of Object.entries(u.bindings)) {
       const s = symbols.get(id);
       if (s?.addr != null) addClaim(claims, conflicts, decorated, s.addr);
     }
-    for (const x of u.inferred) addClaim(claims, conflicts, x.symbol, x.addr);
+    for (const x of u.inferred) {
+      addClaim(claims, conflicts, x.symbol, x.addr);
+      if (x.renames) renames.set(x.symbol, x.renames);
+    }
   }
 
   const learned = [];
   const learnedAddresses = [];
+  const renamed = [];
   const unknown = [];
   const ok = new Set();
   for (const [decorated, addr] of claims) {
@@ -56,8 +62,9 @@ export function reconcile(check, symbols, pe = null) {
       conflicts.push({ symbol: decorated, actual: addr, hard: true, message: `${decorated} is ${named.id} at 0x${hex(named.addr)}, but the original references 0x${hex(addr)}` });
     } else if (atAddr && atAddr.decorated && atAddr.decorated !== decorated) {
       // Another name at a known address: the linker folded identical functions or data into one.
-      // Accepted, but not learned (the address keeps the name it has).
+      // Accepted, but not learned (the address keeps the name it has) unless that name is gone.
       ok.add(decorated);
+      if (renames.get(decorated) === atAddr.decorated && !claims.has(atAddr.decorated)) renamed.push({ decorated, old: atAddr.decorated, id: atAddr.id, addr });
     } else if (atAddr) {
       ok.add(decorated);
       if (!atAddr.decorated) learned.push({ decorated, id: atAddr.id, addr });
@@ -66,6 +73,10 @@ export function reconcile(check, symbols, pe = null) {
       unknown.push({ decorated, addr });
     }
   }
+
+  // Two new names for one address (folded destructors): neither is the one name it has.
+  const renamesAt = new Map();
+  for (const r of renamed) renamesAt.set(r.addr, (renamesAt.get(r.addr) ?? 0) + 1);
 
   const conflictSymbols = new Set(conflicts.map((c) => c.symbol));
   const wrongSymbols = new Set(conflicts.filter((c) => c.hard).map((c) => c.symbol));
@@ -113,6 +124,7 @@ export function reconcile(check, symbols, pe = null) {
   return {
     learned: learned.filter((l) => !conflictSymbols.has(l.decorated)),
     learnedAddresses: learnedAddresses.filter((l) => !conflictSymbols.has(l.decorated)),
+    renamed: renamed.filter((r) => !conflictSymbols.has(r.decorated) && renamesAt.get(r.addr) === 1),
     unknown: unknown.filter((u) => !conflictSymbols.has(u.decorated)),
     conflicts,
     conflictSymbols,

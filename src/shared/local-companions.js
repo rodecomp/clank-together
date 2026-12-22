@@ -39,6 +39,19 @@ export function signatureOf(owner) {
   return tail && tail.endsWith('Z') && tail.length >= 3 ? tail : null;
 }
 
+/**
+ * Whether `name` is what the companion stored as `old` is called now: the same role in the same
+ * unit, under another owner or scope (its function was split, or got another signature), and
+ * `defines` no longer knows the old name. The caller proves that both stand for one address.
+ */
+export function renamedCompanion(old, name, defines) {
+  if (!old || old === name) return false;
+  const [oldUnit, oldName] = unitSplit(old);
+  const [unit, newName] = unitSplit(name);
+  const was = companionOf(oldName), is = companionOf(newName);
+  return !!was && !!is && oldUnit === unit && was.role === is.role && was.role !== 'eh' && !defines(oldName);
+}
+
 function keyOf(unit, name) {
   const c = companionOf(name);
   const sig = c && signatureOf(c.owner);

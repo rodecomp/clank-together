@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:pp-stdout-f91c08c
+    image: rodecomp/server:fn-retire-30292a1
   worker:
-    image: rodecomp/server:pp-stdout-f91c08c
+    image: rodecomp/server:fn-retire-30292a1

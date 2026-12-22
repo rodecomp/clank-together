@@ -8,7 +8,7 @@ import { compareX86Handler } from './x86-eh.js';
 import { localConstructorLookup } from './local-constructors.js';
 import { localVtableLookup } from './local-vtables.js';
 import { createLocalDataLookup } from './local-data.js';
-import { createCompanionLookup } from './local-companions.js';
+import { createCompanionLookup, renamedCompanion } from './local-companions.js';
 import { createLocalCodeProof } from './local-code.js';
 import { reachOf } from './reach.js';
 import { selfcheckFunction } from './selfcheck.js';
@@ -281,6 +281,16 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
     // Names without an ID that the reached pieces refer to are claims like the function's own.
     if (reach?.pending) inferred.push(...reach.pending.map((p) => ({ symbol: p.symbol, addr: p.actual })));
     functions.push({ ...base, addr: sym.addr, ...r, ...(reach && { reach }), ...(damage && { selfcheck: damage }), ...(deletingDestructor && { deletingDestructor: true }), ...(implicit.has(a) && { implicit: true }), asm: procText(proc) });
+  }
+
+  // A function split or given another signature renames its statics, their guards and destructors,
+  // while the database keeps the names it learned first (reconcile.js `renamed`).
+  const defines = (name) => local.has(name) || objFns.has(name);
+  for (const x of inferred) {
+    const own = x.symbol.startsWith(`${unitObj}|`) || objFns.has(x.symbol);
+    const id = own ? symbolAt(x.addr) : null;
+    const was = id ? symbols.get(id)?.decorated : null;
+    if (renamedCompanion(was, x.symbol, defines)) x.renames = was;
   }
 
   const boundSymbols = new Set([...bindings.keys(), ...byAnn.values()]);

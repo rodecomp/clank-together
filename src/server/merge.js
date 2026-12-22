@@ -743,6 +743,13 @@ export class Merger {
     }
     this.clearRemovedStatuses(check, commit, userId);
     for (const l of rec.learned) this.store.run('UPDATE symbols SET decorated = ? WHERE id = ? AND decorated IS NULL', l.decorated, l.id);
+    for (const r of rec.renamed ?? []) {
+      // A name another unit still defines is not gone.
+      if (this.store.get('SELECT 1 FROM symbols WHERE decorated = ? UNION ALL SELECT 1 FROM unit_defs WHERE decorated = ?', r.decorated, r.old)) continue;
+      if (this.store.run('UPDATE symbols SET decorated = ? WHERE id = ? AND decorated = ?', r.decorated, r.id, r.old).changes) {
+        this.store.event('symbol_renamed', userId, { id: r.id, old: r.old, decorated: r.decorated, commit });
+      }
+    }
     // Addresses in the current version found through matching code that references the symbol.
     for (const l of rec.learnedAddresses ?? []) {
       const taken = this.store.get('SELECT 1 FROM symbol_addresses WHERE version_id = ? AND addr = ?', v.id, l.addr);
