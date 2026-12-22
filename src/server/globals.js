@@ -149,7 +149,7 @@ export function scanVariables(text, file = '<input>') {
         const words = prefix.map((t) => t.value);
         const ns = words.indexOf('namespace');
         const cls = ['class', 'struct', 'union'].includes(words[0]) ? 0 : -1;
-        const linkage = words[0] === 'extern' && /^"C(?:\+\+)?"$/.test(words[1] ?? '');
+        const linkage = words.length === 2 && words[0] === 'extern' && /^"C(?:\+\+)?"$/.test(words[1]);
         if (ns >= 0 || cls >= 0 || linkage) {
           const names = ns >= 0 ? words.slice(ns + 1).filter((w) => IDENT.test(w)) : cls >= 0 ? [words[cls + 1]].filter((w) => IDENT.test(w ?? '')) : [];
           walk(i + 1, close, { kind: cls >= 0 ? 'class' : scope.kind, names: [...scope.names, ...names], internal: scope.internal || (ns >= 0 && !names.length) });

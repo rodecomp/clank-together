@@ -97,3 +97,9 @@ test('an internal static annotated with its dynamic initializer needs no data ID
   assert.deepEqual(rules({ 'a.cpp': 'static bool s_registered = (Get()->Register(10014, Create), true);' }), ['s_registered:unannotated-global']);
   assert.deepEqual(rules({ 'a.cpp': 'void f() {\n  // FUNCTION: fn_45545\n  static bool s_once = Init();\n}' }), ['f::s_once:unannotated-global'], 'a local static keeps a guard and storage');
 });
+
+test('an extern "C" function body is a function, so its locals are not globals', () => {
+  const text = 'extern "C" void f(const char* n) {\n  int* it = 0;\n  for (; it; ++it) {}\n}\nextern "C" {\nint shared;\n}\n';
+  const vars = scanVariables(text);
+  assert.deepEqual(vars.filter((v) => !v.local).map((v) => v.name), ['shared']);
+});
