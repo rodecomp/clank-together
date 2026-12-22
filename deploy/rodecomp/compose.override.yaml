@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:cfg-maint-4ca5829
+    image: rodecomp/server:externc-3e4b66a
   worker:
-    image: rodecomp/server:cfg-maint-4ca5829
+    image: rodecomp/server:externc-3e4b66a
