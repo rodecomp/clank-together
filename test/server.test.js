@@ -2054,6 +2054,17 @@ test('admin symbol corrections: size and name; a global is retired only once mai
   ctx.repo.commitFiles({ 'src/annotated.cpp': 'int g_table;\n' }, 'unannotate', 'x <x@y.invalid>');
   assert.equal((await fix(gid, { retire: true, reason: 'member of another object' })).status, 200);
   assert.equal(ctx.store.get('SELECT 1 AS x FROM symbol_addresses WHERE symbol_id = ?', gid), undefined);
+
+  const fid = ctx.store.ensureSymbol({ kind: 'function', versionId: v.id, addr: 0x409200, size: 11 }).symbol.id;
+  ctx.store.run("INSERT INTO tasks (symbol_id, state, updated_at) VALUES (?, 'done', 1)", fid);
+  const done = await fix(fid, { retire: true, reason: 'tail of the previous function' });
+  assert.equal(done.status, 409, 'a function whose task reached main is not retired');
+  ctx.store.run("UPDATE tasks SET state = 'skipped' WHERE symbol_id = ?", fid);
+  ctx.repo.commitFiles({ 'src/fn.cpp': `// FUNCTION: ${fid}\nvoid f() {}\n` }, 'annotate fn', 'x <x@y.invalid>');
+  assert.match((await fix(fid, { retire: true, reason: 'tail of the previous function' })).body.error, /still annotated on main/);
+  ctx.repo.commitFiles({ 'src/fn.cpp': 'void f() {}\n' }, 'unannotate fn', 'x <x@y.invalid>');
+  assert.equal((await fix(fid, { retire: true, reason: 'tail of the previous function' })).status, 200);
+  assert.equal(ctx.store.get('SELECT 1 AS x FROM symbol_addresses WHERE symbol_id = ?', fid), undefined);
 });
 
 test('new work is claimed by region; a single function only to fix one that came back', async () => {

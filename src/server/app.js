@@ -1194,11 +1194,18 @@ export function createApp(ctx) {
         changes.decorated = body.decorated;
       }
       if (body.retire === true) {
-        if (sym.kind !== 'global') throw new HttpError(400, 'only globals are retired this way');
+        if (sym.kind !== 'global' && sym.kind !== 'function') throw new HttpError(400, 'only globals and functions are retired this way');
+        const tag = sym.kind === 'global' ? 'GLOBAL' : 'FUNCTION';
         let annotated = '';
         try {
-          annotated = repo.git(['grep', '-l', '-w', '-e', `GLOBAL: ${sym.id}`, 'HEAD', '--', '.']).trim();
+          annotated = repo.git(['grep', '-l', '-w', '-e', `${tag}: ${sym.id}`, 'HEAD', '--', '.']).trim();
         } catch {}
+        if (sym.kind === 'function') {
+          const task = store.get('SELECT id, state FROM tasks WHERE symbol_id = ?', sym.id);
+          if (task && (task.state === 'leased' || task.state === 'done')) throw new HttpError(409, `${sym.id} has task ${task.id} in state ${task.state}; release or withdraw it first`);
+          const live = task && store.get(`SELECT id FROM attempts WHERE task_id = ? AND state IN (${LIVE_STATES.map(() => '?').join(', ')}) LIMIT 1`, task.id, ...LIVE_STATES);
+          if (live) throw new HttpError(409, `${sym.id} has live attempt ${live.id}; withdraw it first`);
+        }
         if (annotated) throw new HttpError(409, `${sym.id} is still annotated on main (${annotated.split('\n').map((l) => l.replace(/^HEAD:/, '')).join(', ')}); remove those annotations with a maintenance batch first`);
         if (!v) throw new HttpError(409, 'no current version');
         old.retired = !store.get('SELECT 1 FROM symbol_addresses WHERE symbol_id = ? AND version_id = ?', sym.id, v.id);

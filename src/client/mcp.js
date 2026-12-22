@@ -142,7 +142,7 @@ const TOOLS = [
         name: { type: ['string', 'null'], maxLength: 200, description: 'human-readable name; null clears it' },
         decorated: { type: 'string', minLength: 1, maxLength: 2048, pattern: '^[!-~]+$', description: 'exact decorated name; visible ASCII only, no whitespace or truncation' },
         swapDecoratedWith: { type: 'string', pattern: '^(fn|gl|vt|st)_[0-9]+$', description: 'other stable ID of the same symbol kind whose decorated name is exchanged with this one' },
-        retire: { type: 'boolean', description: 'retire a global only after main no longer annotates it' },
+        retire: { type: 'boolean', description: 'retire a global or function only after main no longer annotates it' },
       },
       required: ['id', 'reason'],
     },
