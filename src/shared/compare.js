@@ -285,7 +285,9 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
 
   // A function split or given another signature renames its statics, their guards and destructors,
   // while the database keeps the names it learned first (reconcile.js `renamed`).
-  const defines = (name) => local.has(name) || objFns.has(name);
+  const untagged = (name) => name.replace(/\?A0x[0-9a-f]{8}@/g, '?A@');
+  const emitted = new Set([...local.keys(), ...objFns.keys()].map(untagged));
+  const defines = (name) => emitted.has(untagged(name));
   for (const x of inferred) {
     const own = x.symbol.startsWith(`${unitObj}|`) || objFns.has(x.symbol);
     const id = own ? symbolAt(x.addr) : null;

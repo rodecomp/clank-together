@@ -86,7 +86,9 @@ export function reconcile(check, symbols, pe = null) {
     for (const f of u.functions) {
       if (f.status !== STATUS.UNRESOLVED) continue;
       const pending = (f.relocations ?? []).filter((r) => r.unresolved);
-      const allKnown = pending.every((r) => !r.structural && ok.has(r.symbol) && byAddr.has(r.actual));
+      // An implicit copy (compare.js) claims no names, so its references are judged here alone.
+      const settled = (r) => ok.has(r.symbol) || (f.implicit && !claims.has(r.symbol) && !byDecorated.has(r.symbol));
+      const allKnown = pending.every((r) => !r.structural && settled(r) && byAddr.has(r.actual));
       // An ambiguous name only means it cannot be learned; the function's own bytes and
       // references were fine, so it stays unresolved (reviewers see why) instead of failing.
       const conflicted = pending.filter((r) => conflictSymbols.has(r.symbol)).map((r) => r.symbol);

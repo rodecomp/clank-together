@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { addCompanionCandidate, createCompanionLookup } from '../src/shared/local-companions.js';
+import { addCompanionCandidate, createCompanionLookup, renamedCompanion } from '../src/shared/local-companions.js';
+import { reconcile } from '../src/shared/reconcile.js';
 
 const unit = 'Source/UI/Quest/UIRenewQuestUI.obj';
 const type = 'AAV?$EncryptedName@$0CP@$0LCDNBAPCPEJNHCL@@@XZ';
@@ -41,6 +42,43 @@ test('companions stay unresolved without a bound local owner, while the old owne
   assert.deepEqual(lookup({ ownerKept: true }), none);
   const twin = forms(`?NormalOnButtonName2@@YA${type}`);
   assert.deepEqual(lookup({ extra: Object.entries(twin) }), none);
+});
+
+const was = `${unit}|??__J?1???R<lambda_1>@?4??Init@@YAXPAD@Z@QBE@XZ@51`;
+const is = `${unit}|??__J?1???R<lambda_1>@?4??Split@@YAXXZ@QBE@XZ@51`;
+
+test('a companion takes a new name only in its unit and role, once the old name is gone', () => {
+  const gone = () => false;
+  assert.equal(renamedCompanion(was, is, gone), true);
+  assert.equal(renamedCompanion(was, is, (n) => n === was.split('|')[1]), false);
+  assert.equal(renamedCompanion(was, is.replace(unit, 'Source/Other.obj'), gone), false);
+  assert.equal(renamedCompanion(was, `${unit}|?name@?1???R<lambda_1>@?4??Split@@YAXXZ@QBE@XZ@4HA`, gone), false);
+  assert.equal(renamedCompanion(null, is, gone), false);
+});
+
+test('reconcile renames an address only when one new name claims it and the old name is unused', () => {
+  const symbols = new Map([['gl_1', { id: 'gl_1', kind: 'global', decorated: was, addr: 0x1000 }]]);
+  const run = (...inferred) => reconcile({ units: [{ bindings: {}, functions: [], inferred }] }, symbols).renamed;
+  const claim = { symbol: is, addr: 0x1000, renames: was };
+  assert.deepEqual(run(claim), [{ decorated: is, old: was, id: 'gl_1', addr: 0x1000 }]);
+  assert.deepEqual(run(claim, { symbol: was, addr: 0x1000 }), []);
+  assert.deepEqual(run(claim, { ...claim, symbol: is.replace('Split', 'Other') }), []);
+  assert.deepEqual(run(claim, { ...claim, addr: 0x2000 }), []);
+  assert.deepEqual(run({ symbol: is, addr: 0x1000 }), []);
+});
+
+test('an implicit copy is exact when its references reach known addresses, not when they are structural or unknown', () => {
+  const symbols = new Map([['fn_1', { id: 'fn_1', kind: 'function', addr: 0x1000 }]]);
+  const run = (ref, implicit = true) => {
+    const f = { status: 'match_unresolved', implicit, relocations: [{ symbol: '?g@@YAXXZ', actual: 0x1000, ok: true, unresolved: true, ...ref }] };
+    const rec = reconcile({ units: [{ bindings: {}, functions: [f], inferred: [] }] }, symbols);
+    assert.deepEqual(rec.learned, []);
+    return f.status;
+  };
+  assert.equal(run({}), 'exact');
+  assert.equal(run({}, false), 'match_unresolved');
+  assert.equal(run({ actual: 0x2000 }), 'match_unresolved');
+  assert.equal(run({ structural: true }), 'match_unresolved');
 });
 
 test('a different unit, role or signature is not a companion', () => {
