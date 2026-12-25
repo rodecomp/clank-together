@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:externc-3e4b66a
+    image: rodecomp/server:guard-order-c6d79bc
   worker:
-    image: rodecomp/server:externc-3e4b66a
+    image: rodecomp/server:guard-order-c6d79bc
