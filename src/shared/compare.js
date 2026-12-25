@@ -7,8 +7,8 @@ import { FUNCTION_KINDS, hex } from './annotations.js';
 import { compareX86Handler } from './x86-eh.js';
 import { localConstructorLookup } from './local-constructors.js';
 import { localVtableLookup } from './local-vtables.js';
-import { createLocalDataLookup } from './local-data.js';
-import { createCompanionLookup, renamedCompanion } from './local-companions.js';
+import { createLocalDataLookup, isCountedGuard } from './local-data.js';
+import { createCompanionLookup, renamedCompanion, untagged } from './local-companions.js';
 import { createLocalCodeProof } from './local-code.js';
 import { reachOf } from './reach.js';
 import { selfcheckFunction } from './selfcheck.js';
@@ -224,7 +224,8 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
   const localTable = localVtableLookup({ obj, functions: objFns, pe, symbols, nameIndex, bindings, unitObj, locals: local });
   const localData = createLocalDataLookup({ obj, unitObj, symbols, nameIndex, functions: objFns, bindings });
   const companion = createCompanionLookup({ functions: objFns, bindings, symbols, nameIndex });
-  const resolve = (name) => bindings.get(name) ?? nameIndex.get(name) ?? localConstructor(name) ?? localTable(name) ?? localData(name) ?? companion(name);
+  // A guard's counter may now be the one another guard was stored under: its place decides first.
+  const resolve = (name) => bindings.get(name) ?? (isCountedGuard(name) ? localData(name) : null) ?? nameIndex.get(name) ?? localConstructor(name) ?? localTable(name) ?? localData(name) ?? companion(name);
   const withLocalNames = (fn) =>
     fn.relocs.some((r) => local.has(r.symbol?.name)) ? { ...fn, relocs: fn.relocs.map((r) => (local.has(r.symbol?.name) ? { ...r, symbol: { ...r.symbol, name: qualify(r.symbol.name) } } : r)) } : fn;
   const eh = !obj.is64 && !pe.is64 ? { obj, functions: objFns, pe, known: (name) => symbols.get(resolve(qualify(name)))?.addr } : null;
@@ -285,7 +286,6 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
 
   // A function split or given another signature renames its statics, their guards and destructors,
   // while the database keeps the names it learned first (reconcile.js `renamed`).
-  const untagged = (name) => name.replace(/\?A0x[0-9a-f]{8}@/g, '?A@');
   const emitted = new Set([...local.keys(), ...objFns.keys()].map(untagged));
   const defines = (name) => emitted.has(untagged(name));
   for (const x of inferred) {
@@ -708,8 +708,25 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
     diffRegions: sameLength ? diffRegions(diffs, ours, orig, proc) : [],
     relocations: relocResults.filter((r) => !r.ok || r.unresolved),
     // Where the original points is only meaningful when the code lines up.
-    inferred: status === STATUS.MISMATCH ? [] : inferred,
+    inferred: status !== STATUS.MISMATCH || (sameLength && !badRelocs.length && onlySwappedAddends(ours, orig, diffs)) ? inferred : [],
   };
+}
+
+/**
+ * Whether all differing bytes are SIB bytes with base and index exchanged at scale 1: [ecx+edi]
+ * for [edi+ecx], the same address computed by the same instruction. Such code is not
+ * byte-identical, but every reference in it is where the original has it.
+ */
+export function onlySwappedAddends(ours, orig, diffs) {
+  return diffs.every((i) => {
+    if (i < 2 || diffs.includes(i - 1)) return false;
+    const modrm = ours[i - 1], a = ours[i], b = orig[i];
+    const base = a & 7, index = (a >> 3) & 7;
+    if ((modrm & 7) !== 4 || modrm >> 6 === 3 || a >> 6 || b >> 6) return false;
+    // esp is no index, and ebp as a base without displacement means "no base".
+    if (base === 4 || index === 4 || (modrm >> 6 === 0 && (base === 5 || index === 5))) return false;
+    return (b & 7) === index && ((b >> 3) & 7) === base;
+  });
 }
 
 /**

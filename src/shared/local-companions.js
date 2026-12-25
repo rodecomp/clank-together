@@ -42,15 +42,25 @@ export function signatureOf(owner) {
 /**
  * Whether `name` is what the companion stored as `old` is called now: the same role in the same
  * unit, under another owner or scope (its function was split, or got another signature), and
- * `defines` no longer knows the old name. The caller proves that both stand for one address.
+ * `defines` no longer knows the old name; or the same writable static, whose function moved to
+ * another unit (constants of two units may be folded into one). The caller proves that both stand
+ * for one address.
  */
 export function renamedCompanion(old, name, defines) {
   if (!old || old === name) return false;
   const [oldUnit, oldName] = unitSplit(old);
   const [unit, newName] = unitSplit(name);
-  const was = companionOf(oldName), is = companionOf(newName);
-  return !!was && !!is && oldUnit === unit && was.role === is.role && was.role !== 'eh' && !defines(oldName);
+  const was = companionOf(shallow(oldName)), is = companionOf(shallow(newName));
+  if (!was || !is || was.role !== is.role || was.role === 'eh') return false;
+  if (oldUnit === unit) return !defines(oldName);
+  return !!oldUnit && !!unit && (was.role === 'guard' || newName.endsWith('A')) && untagged(oldName) === untagged(newName);
 }
+
+/** A name without the hash of its anonymous namespace, which changes with the unit's path. */
+export const untagged = (name) => name.replace(/\?A0x[0-9a-f]{8}@/g, '?A@');
+
+// Scopes past the tenth are numbered with letters (`?L@?`); FORMS knows the digits.
+const shallow = (name) => name.replace(/^(\?\?__J|\?[^@?]+@|\?\?__[EF]\w+@)\?[A-P]+@\?/, '$1?1?');
 
 function keyOf(unit, name) {
   const c = companionOf(name);

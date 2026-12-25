@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { addLocalDataCandidate, createLocalDataLookup } from '../src/shared/local-data.js';
 import { CoffObject } from '../src/shared/coff.js';
-import { compareFunction, STATUS } from '../src/shared/compare.js';
+import { compareFunction, onlySwappedAddends, STATUS } from '../src/shared/compare.js';
 import { PEImage } from '../src/shared/pe.js';
 import { buildCoff, buildPe, FN_ADDR, GLOBAL_ADDR } from './helpers.js';
 
@@ -65,6 +65,32 @@ test('a function-local static init guard keeps its identity when only the $S cou
   assert.equal(example({ name: ours, stored, section: tls, defs: [local(ours), local(ours.replace('$S400@', '$S9@'))] })(key), null, 'two guards compiled');
   const tagged = '?$S695@?1???RHangameJoinUrl@?A0x6e101330@@QBEAAV?$EncryptedName@$0FA@$0?MDE@@XZ@4IA';
   assert.equal(example({ name: tagged, stored: tagged.replace('$S695@', '$S696@').replace('6e101330', 'c7bc3558'), section: tls })(qual(unit, tagged)), 'gl_1', 'counter and namespace tag');
+});
+
+test('guards of one scope keep their order when the counters shift, also onto each other', () => {
+  const at = (n) => `?$S${n}@?L@??Receive@Mode@@QAEXXZ@4IA`;
+  const find = (stored, ours, name) => example({ name: at(name), stored: at(stored[0]), section: { name: '.bss', isCode: false },
+    extra: stored.slice(1).map((n, i) => [`gl_${i + 2}`, qual(unit, at(n))]), defs: ours.map((n) => local(at(n))) })(qual(unit, at(name)));
+  assert.equal(find([1101, 1102], [1103, 1104], 1103), 'gl_1');
+  assert.equal(find([1101, 1102], [1104, 1103], 1104), 'gl_2');
+  assert.equal(find([1101, 1102], [1102, 1103], 1102), 'gl_1', 'the counter of the other guard');
+  assert.equal(find([1102, 1101], [9, 10], 9), 'gl_2', 'numeric order, not the order of the records');
+  assert.equal(find([1101, 1102], [1103], 1103), null, 'one is gone: which one is unknown');
+  assert.equal(find([1101, 1102], [1103, 1104, 1105], 1104), null, 'one is new');
+});
+
+test('only an exchanged base and index at scale 1 leaves the references where they are', () => {
+  const same = (ours, orig) => {
+    const a = Buffer.from(ours, 'hex'), b = Buffer.from(orig, 'hex');
+    return onlySwappedAddends(a, b, [...a.keys()].filter((i) => a[i] !== b[i]));
+  };
+  assert.equal(same('880439', '88040f'), true, 'mov [ecx+edi], al');
+  assert.equal(same('88440aff', '884411ff'), true, 'with a displacement');
+  assert.equal(same('880439', '88040e'), false, 'another register');
+  assert.equal(same('880479', '88044f'), false, 'scaled index');
+  assert.equal(same('88040d', '880429'), false, 'ebp as base without displacement');
+  assert.equal(same('b039', 'b00f'), false, 'an immediate');
+  assert.equal(same('8bc139', '8bc10f'), false, 'no SIB byte');
 });
 
 test('a moved function static requires its exact externally bound and referencing owner', () => {

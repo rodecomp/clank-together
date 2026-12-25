@@ -52,8 +52,20 @@ test('a companion takes a new name only in its unit and role, once the old name 
   assert.equal(renamedCompanion(was, is, gone), true);
   assert.equal(renamedCompanion(was, is, (n) => n === was.split('|')[1]), false);
   assert.equal(renamedCompanion(was, is.replace(unit, 'Source/Other.obj'), gone), false);
+  const deep = (s) => s.replace('__J?1?', '__J?L@?');
+  assert.equal(renamedCompanion(deep(was), deep(is), gone), true, 'a scope numbered with letters');
   assert.equal(renamedCompanion(was, `${unit}|?name@?1???R<lambda_1>@?4??Split@@YAXXZ@QBE@XZ@4HA`, gone), false);
   assert.equal(renamedCompanion(null, is, gone), false);
+});
+
+test('a writable static and its guard follow their function to another unit, a constant does not', () => {
+  const always = () => true;
+  const moved = (name) => name.replace(unit, 'Source/Other.obj').replace('0x11111111', '0x22222222');
+  const data = `${unit}|?name@?1???R<lambda_1>@?4??Init@@YAXPAD@Z@QBE@XZ@4V?$EncryptedName@$05$00@?A0x11111111@@A`;
+  assert.equal(renamedCompanion(was, moved(was), always), true);
+  assert.equal(renamedCompanion(data, moved(data), always), true);
+  assert.equal(renamedCompanion(data, moved(data).replace('Init@@', 'Load@@'), always), false);
+  assert.equal(renamedCompanion(data.replace(/A$/, 'B'), moved(data).replace(/A$/, 'B'), always), false);
 });
 
 test('reconcile renames an address only when one new name claims it and the old name is unused', () => {
