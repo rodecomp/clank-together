@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:guard-order-c6d79bc
+    image: rodecomp/server:remeasure-names-4299f54
   worker:
-    image: rodecomp/server:guard-order-c6d79bc
+    image: rodecomp/server:remeasure-names-4299f54
