@@ -26,6 +26,17 @@
       "cpus": 8,
       "jobs": 8,
       "wine": "wibo"
+    },
+    "ragnarok-vc1416": {
+      "type": "docker",
+      "image": "rodecomp/compiler:vc1416-wibo",
+      "toolchainRoot": "Z:\\opt\\vc1416",
+      "jobVolume": "rodecomp_data",
+      "jobVolumeRoot": "/var/lib/docker/volumes/rodecomp_data/_data",
+      "memory": "6g",
+      "cpus": 8,
+      "jobs": 8,
+      "wine": "wibo"
     }
   },
   "allowUnsandboxedRunners": false,

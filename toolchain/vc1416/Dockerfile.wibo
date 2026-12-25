@@ -1,0 +1,17 @@
+# VS2017 15.9 (cl.exe 19.16) under wibo, for a project's secondary "vc1416" toolchain
+# (compile.json shapeToolchains; rodecomp: ragnarok-vc1416, libpng).
+#
+# Reuses rodecomp/compiler:v142-wibo-glibc (wibo, /opt/td/env.sh) and adds the kit.
+# The Microsoft compiler is NOT redistributable: the build context holds the server's
+# packed kit, <data>/toolchain/<name>/toolchain.tar.gz (td-server toolchain pack --name),
+# whose top directory "toolchain/" contains VC/ and "Program Files/". wibo only loads
+# 32-bit programs, so the kit has the Hostx86/x86 compiler.
+#
+# Build:  docker build -f toolchain/vc1416/Dockerfile.wibo -t rodecomp/compiler:vc1416-wibo <dir with toolchain.tar.gz>
+# server.json runners["ragnarok-vc1416"]: image "rodecomp/compiler:vc1416-wibo", wine "wibo",
+# toolchainRoot "Z:\\opt\\vc1416". Reference the image by tag: an image kept only by ID is
+# removed by `docker image prune`.
+FROM rodecomp/compiler:v142-wibo-glibc
+ADD toolchain.tar.gz /opt/vc1416-unpack/
+RUN mv /opt/vc1416-unpack/toolchain /opt/vc1416 && rmdir /opt/vc1416-unpack && chmod -R a+rX /opt/vc1416
+WORKDIR /job

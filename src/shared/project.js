@@ -61,7 +61,7 @@ export function loadProject(repoDir, readFile = (file) => readProjectFile(repoDi
 
 /** Project configuration files an admin may change in a maintenance batch (maintenance.js). */
 export function projectConfigPaths(project) {
-  return ['data/decomp.json', project.compileCommands].filter(Boolean);
+  return ['data/decomp.json', project.compileCommands, 'data/toolchain.lock.json'].filter(Boolean);
 }
 
 /**
