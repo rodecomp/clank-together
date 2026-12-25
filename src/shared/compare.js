@@ -277,11 +277,14 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
     const damage = selfcheck && r.status !== STATUS.MISMATCH ? selfcheckFunction({ pe, addr: sym.addr, length: fn.bytes.length, judge, stride: selfcheck.stride }) : null;
     // An implicit copy only measures the linked candidate; names are learned from annotated code.
     if (!implicit.has(a)) inferred.push(...r.inferred);
+    // A mismatch that names what it references (onlySwappedAddends) is measured again once the
+    // names are stored, like a match_unresolved function (verify.js remeasureUnresolved).
+    const namesReferences = r.status === STATUS.MISMATCH && r.inferred.length > 0 && !implicit.has(a);
     delete r.inferred;
     const deletingDestructor = /^\?\?1/.test(symbol) && isDeletingDestructor(pe, sym.addr, sym.size);
     // Names without an ID that the reached pieces refer to are claims like the function's own.
     if (reach?.pending) inferred.push(...reach.pending.map((p) => ({ symbol: p.symbol, addr: p.actual })));
-    functions.push({ ...base, addr: sym.addr, ...r, ...(reach && { reach }), ...(damage && { selfcheck: damage }), ...(deletingDestructor && { deletingDestructor: true }), ...(implicit.has(a) && { implicit: true }), asm: procText(proc) });
+    functions.push({ ...base, addr: sym.addr, ...r, ...(reach && { reach }), ...(damage && { selfcheck: damage }), ...(deletingDestructor && { deletingDestructor: true }), ...(implicit.has(a) && { implicit: true }), ...(namesReferences && { namesReferences: true }), asm: procText(proc) });
   }
 
   // A function split or given another signature renames its statics, their guards and destructors,

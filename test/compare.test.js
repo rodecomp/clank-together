@@ -36,6 +36,23 @@ function run({ objPatch, globalName, nameIndex = new Map(), syms = symbols(), re
   return { result, fn: result.functions[0] };
 }
 
+test('a mismatch names its references only when an exchanged base and index is all that differs', () => {
+  const measure = (ours, original) => {
+    const f = fixture({ objPatch: (code) => Buffer.from(ours, 'hex').copy(code, 0) });
+    const image = Buffer.from(f.pe);
+    Buffer.from(original, 'hex').copy(image, image.indexOf(Buffer.from('558bece8', 'hex')));
+    return compareObject({ obj: new CoffObject(f.obj), listing: parseListing(f.listing), file: FILE, annotations: parseAnnotations(f.source, FILE).annotations, symbols: symbols(), pe: new PEImage(image) });
+  };
+  const swapped = measure('8b0439', '8b040f');
+  assert.equal(swapped.functions[0].status, STATUS.MISMATCH);
+  assert.equal(swapped.functions[0].namesReferences, true);
+  assert.deepEqual(swapped.inferred.map((x) => x.addr).sort(), [CALLEE_ADDR, GLOBAL_ADDR].sort());
+  const other = measure('8b0439', '8b040e');
+  assert.equal(other.functions[0].status, STATUS.MISMATCH);
+  assert.equal(other.functions[0].namesReferences, undefined);
+  assert.deepEqual(other.inferred, []);
+});
+
 test('a linked copy of a function annotated in another file is compared by its known decorated name', () => {
   const f = fixture();
   // The annotation lives in a header this unit's listing never names (a template copy).

@@ -895,10 +895,11 @@ export class Verifier {
    * A merge that references data or vtables nobody had named yet creates their symbols only after
    * it compared the code: functions referencing them stay recorded as match_unresolved although
    * main, compiled again, resolves every reference (and can then prove EH handlers whose metadata
-   * reaches those symbols). Measures the units that recorded such functions once more.
+   * reaches those symbols). Measures the units that recorded such functions once more, and those
+   * with a mismatch whose references became known the same way (compare.js namesReferences).
    */
   async remeasureUnresolved(check, jobName) {
-    const units = [...new Set(check.units.flatMap((u) => (u.compiled && u.functions.some((f) => f.status === STATUS.UNRESOLVED) ? [u.file] : [])))];
+    const units = [...new Set(check.units.flatMap((u) => (u.compiled && u.functions.some((f) => f.status === STATUS.UNRESOLVED || f.namesReferences) ? [u.file] : [])))];
     return units.length ? this.remeasure(units, `remeasure-${jobName}`) : 0;
   }
 

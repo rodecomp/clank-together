@@ -87,6 +87,21 @@ test('idle verifier revisits a corrected size at the same HEAD, including after 
   assert.deepEqual(calls, [file, file]);
 });
 
+test('units whose functions named their references are measured again, also when those are mismatches', async () => {
+  const v = Object.create(Verifier.prototype);
+  const calls = [];
+  v.remeasure = async (files) => calls.push(files);
+  const unit = (file, f, compiled = true) => ({ file, compiled, functions: [f] });
+  await v.remeasureUnresolved({ units: [
+    unit('a.cpp', { status: 'match_unresolved' }),
+    unit('b.cpp', { status: 'mismatch', namesReferences: true }),
+    unit('c.cpp', { status: 'mismatch' }),
+    unit('d.cpp', { status: 'exact' }),
+    unit('e.cpp', { status: 'match_unresolved' }, false),
+  ] }, 'job');
+  assert.deepEqual(calls, [['a.cpp', 'b.cpp']]);
+});
+
 test('decorated corrections require maintainer authorization and session CSRF', async (t) => {
   const f = await fixture(t);
   const before = f.state();
