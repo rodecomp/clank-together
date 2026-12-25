@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:remeasure-names-4299f54
+    image: rodecomp/server:vc1416-5defb45
   worker:
-    image: rodecomp/server:remeasure-names-4299f54
+    image: rodecomp/server:vc1416-5defb45
