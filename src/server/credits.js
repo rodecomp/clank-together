@@ -45,16 +45,19 @@ const REEL = [
 ];
 
 export class Credits {
-  constructor({ store }) {
+  /** `bank` holds balances and games: the shared accounts (shared-accounts.js), or the site itself. */
+  constructor({ store, shared = null }) {
     this.store = store;
+    this.shared = shared;
+    this.bank = shared ?? store;
   }
 
   balance(userId) {
-    return this.store.get('SELECT COALESCE(SUM(amount), 0) AS n FROM credit_ledger WHERE user_id = ?', userId).n;
+    return this.bank.get('SELECT COALESCE(SUM(amount), 0) AS n FROM credit_ledger WHERE user_id = ?', userId).n;
   }
 
-  book(userId, amount, reason, ref) {
-    return Number(this.store.run('INSERT OR IGNORE INTO credit_ledger (user_id, amount, reason, ref, created_at) VALUES (?, ?, ?, ?, ?)', userId, amount, reason, ref, now()).changes);
+  book(userId, amount, reason, ref, db = this.bank) {
+    return Number(db.run('INSERT OR IGNORE INTO credit_ledger (user_id, amount, reason, ref, created_at) VALUES (?, ?, ?, ?, ?)', userId, amount, reason, ref, now()).changes);
   }
 
   /** An admin's manual grant (negative takes credits away). Each grant is its own ledger entry. */
@@ -64,6 +67,24 @@ export class Credits {
     return { balance: this.balance(userId), granted: amount };
   }
 
+  /** Books new earnings here and passes them on to the shared balance. */
+  sync() {
+    const n = this.bookEarnings();
+    if (this.shared) this.push();
+    return n;
+  }
+
+  /** Copies this site's ledger entries the shared one does not have yet, in order. */
+  push() {
+    const { shared } = this;
+    const from = shared.get('SELECT COALESCE(MAX(site_row), 0) AS n FROM credit_ledger WHERE site = ?', shared.site).n;
+    const rows = this.store.all('SELECT * FROM credit_ledger WHERE id > ? ORDER BY id', from);
+    if (!rows.length) return;
+    shared.tx(() => {
+      for (const r of rows) shared.run('INSERT OR IGNORE INTO credit_ledger (user_id, amount, reason, ref, created_at, site, site_row) VALUES (?, ?, ?, ?, ?, ?, ?)', r.user_id, r.amount, r.reason, r.ref, r.created_at, shared.site, r.id);
+    });
+  }
+
   /**
    * Books every earning that is not booked yet. Returns how many entries were added.
    * The scans read a snapshot outside the write transaction: they take about a second on a large
@@ -71,7 +92,7 @@ export class Credits {
    * Booking is idempotent (INSERT OR IGNORE on the ledger's unique key), so an earning another
    * process books between the scan and the write is not booked twice.
    */
-  sync() {
+  bookEarnings() {
     const missing = (reason, refExpr) => `NOT EXISTS (SELECT 1 FROM credit_ledger l WHERE l.user_id = a.user_id AND l.reason = '${reason}' AND l.ref = ${refExpr})`;
     const entries = [];
     // Merged code: byte-identical or peer-confirmed, scaled by size and by earlier failures.
@@ -106,7 +127,7 @@ export class Credits {
     if (!entries.length) return 0;
     let n = 0;
     this.store.tx(() => {
-      for (const e of entries) n += this.book(...e);
+      for (const e of entries) n += this.book(...e, this.store);
     });
     return n;
   }
@@ -114,19 +135,19 @@ export class Credits {
   /** What the arcade shows a player: balance, recent entries, whether the daily bailout is open. */
   wallet(userId) {
     const balance = this.balance(userId);
-    const earned = this.store.all(`SELECT reason, SUM(amount) AS n, COUNT(*) AS c FROM credit_ledger WHERE user_id = ? AND amount > 0 AND reason NOT LIKE 'game:%' GROUP BY reason`, userId);
-    const recent = this.store.all('SELECT id, game, bet, payout, detail, created_at FROM game_rounds WHERE user_id = ? ORDER BY id DESC LIMIT 15', userId).map((r) => ({ ...r, detail: JSON.parse(r.detail ?? '{}') }));
+    const earned = this.bank.all(`SELECT reason, SUM(amount) AS n, COUNT(*) AS c FROM credit_ledger WHERE user_id = ? AND amount > 0 AND reason NOT LIKE 'game:%' GROUP BY reason`, userId);
+    const recent = this.bank.all('SELECT id, game, bet, payout, detail, created_at FROM game_rounds WHERE user_id = ? ORDER BY id DESC LIMIT 15', userId).map((r) => ({ ...r, detail: JSON.parse(r.detail ?? '{}') }));
     return { balance, earned: Object.fromEntries(earned.map((e) => [e.reason, { credits: e.n, times: e.c }])), recent, bailout: balance < 5 && !this.bailoutTaken(userId), awards: AWARDS, maxBet: MAX_BET };
   }
 
   bailoutTaken(userId) {
-    return !!this.store.get(`SELECT 1 FROM credit_ledger WHERE user_id = ? AND reason = 'bailout' AND ref = ?`, userId, new Date().toISOString().slice(0, 10));
+    return !!this.bank.get(`SELECT 1 FROM credit_ledger WHERE user_id = ? AND reason = 'bailout' AND ref = ?`, userId, new Date().toISOString().slice(0, 10));
   }
 
   bailout(userId) {
-    return this.store.tx(() => {
+    return this.bank.tx(() => {
       if (this.balance(userId) >= 5) throw new HttpError(409, 'the bailout is for players below 5 credits');
-      if (!this.book(userId, BAILOUT, 'bailout', new Date().toISOString().slice(0, 10))) throw new HttpError(409, 'already taken today; come back tomorrow (or merge a function)');
+      if (this.bailoutTaken(userId) || !this.book(userId, BAILOUT, 'bailout', new Date().toISOString().slice(0, 10))) throw new HttpError(409, 'already taken today; come back tomorrow (or merge a function)');
       return { balance: this.balance(userId), granted: BAILOUT };
     });
   }
@@ -137,24 +158,25 @@ export class Credits {
     if (!Number.isFinite(bet) || bet < 1 || bet > MAX_BET) throw new HttpError(400, `bet 1 to ${MAX_BET} credits`);
     const outcome = GAMES[game];
     if (!outcome) throw new HttpError(404, `no game ${game}; try ${Object.keys(GAMES).join(', ')}`);
-    return this.store.tx(() => {
+    const round = this.bank.tx(() => {
       if (this.balance(userId) < bet) throw new HttpError(409, 'not enough credits');
       const { payout, detail } = outcome(bet, params);
-      const id = Number(this.store.run('INSERT INTO game_rounds (user_id, game, bet, payout, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)', userId, game, bet, payout, JSON.stringify(detail), now()).lastInsertRowid);
+      const id = Number(this.bank.run('INSERT INTO game_rounds (user_id, game, bet, payout, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)', userId, game, bet, payout, JSON.stringify(detail), now()).lastInsertRowid);
       this.book(userId, -bet, `game:${game}`, `round:${id}:bet`);
       if (payout) this.book(userId, payout, `game:${game}`, `round:${id}:win`);
-      if (payout >= bet * 10 && payout >= 100) this.store.event('game_win', userId, { game, bet, payout });
       return { round: id, game, bet, payout, detail, balance: this.balance(userId) };
     });
+    if (round.payout >= bet * 10 && round.payout >= 100) this.store.event('game_win', userId, { game, bet, payout: round.payout });
+    return round;
   }
 
   leaderboard(limit = 15) {
-    const rich = this.store.all(
+    const rich = this.bank.all(
       `SELECT u.name, SUM(l.amount) AS balance, SUM(CASE WHEN l.amount > 0 AND l.reason NOT LIKE 'game:%' AND l.reason != 'bailout' THEN l.amount ELSE 0 END) AS earned
          FROM credit_ledger l JOIN users u ON u.id = l.user_id WHERE u.status = 'active' GROUP BY u.id ORDER BY balance DESC LIMIT ?`,
       limit,
     );
-    const wins = this.store.all(
+    const wins = this.bank.all(
       `SELECT u.name, r.game, r.bet, r.payout, r.created_at FROM game_rounds r JOIN users u ON u.id = r.user_id WHERE r.created_at > ? AND r.payout > r.bet ORDER BY r.payout DESC LIMIT 10`,
       now() - 86_400_000,
     );

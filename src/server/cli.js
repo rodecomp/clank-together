@@ -7,9 +7,10 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { openServer, startServer, DEFAULT_CONFIG } from './app.js';
+import { openServer, startServer, loadConfig, DEFAULT_CONFIG } from './app.js';
 import { Store, now } from './db.js';
 import { Accounts } from './accounts.js';
+import { SharedAccounts, openShared, joinAccounts } from './shared-accounts.js';
 import { agentGuidance, setAgentGuidance, resetAgentGuidance } from './guidance.js';
 import { productivity, formatProductivity } from './stats.js';
 import { PEImage } from '../shared/pe.js';
@@ -37,6 +38,8 @@ Usage: td-server <command> [options]   (all commands accept --data <dir>, defaul
   user review-weight <name> <1|2|auto>   weight of its peer verdicts (auto: earned, trust.js)
   user password <name> [--password-stdin] reset a password (logs out browser sessions)
   user token <name> [label]              create an API token for an account
+  accounts join                          move this site's accounts and credits into the shared database
+                                         named in server.json ("accounts": { "file", "site" }); offline
   version add <id> <exe> [--current]     register a target executable version
   version set-current <id>
   stats [json] [--hours N]               pipeline productivity (submitted, merged, losses, reviews)
@@ -176,8 +179,14 @@ async function main() {
     return console.log(agentGuidance(store) ?? '(off: agents get no guidance)');
   }
 
+  if (cmd === 'accounts') {
+    const { accounts: shared } = loadConfig(dataDir);
+    if (sub !== 'join' || !shared) throw new Error('usage: td-server accounts join (server.json: "accounts": { "file", "site" }; web and worker stopped)');
+    return console.log(joinAccounts(new Store(path.join(dataDir, 'td.sqlite')), new SharedAccounts(shared, { create: true })));
+  }
+
   if (cmd === 'user') {
-    const accounts = new Accounts(new Store(path.join(dataDir, 'td.sqlite')));
+    const accounts = new Accounts(new Store(path.join(dataDir, 'td.sqlite')), openShared(loadConfig(dataDir)));
     const name = rest[0];
     // Passwords come from stdin (--password-stdin) or are generated and printed once.
     const password = async () => (values['password-stdin'] ? (await readStdin()).replace(/^﻿/, '').replace(/\r?\n$/, '') : crypto.randomBytes(18).toString('base64url'));

@@ -26,6 +26,7 @@ import { Router, HttpError, readJson, sendJson, RateLimiter } from './http.js';
 import { Regions } from './regions.js';
 import { linkedUnits } from './linked.js';
 import { Credits, SLOT_TABLE } from './credits.js';
+import { openShared } from './shared-accounts.js';
 import { Live } from './live.js';
 import { Quality, LIMITS } from './quality.js';
 import { Trust } from './trust.js';
@@ -144,7 +145,9 @@ export function openServer(dataDir, { log = console } = {}) {
   verifier.regions = regions;
   verifier.projectHead = projectHead;
   const merger = new Merger({ store, config, repo, project, tasks, verifier, getPe, peers, log });
-  const accounts = new Accounts(store);
+  const shared = openShared(config);
+  const accounts = new Accounts(store, shared);
+  accounts.pull();
   const originals = new Originals({ store });
   const ghidra = new ServerGhidra({ config, store, originals, log });
   merger.onMerged = (commit) => ghidra.scheduleRefresh(commit);
@@ -153,7 +156,7 @@ export function openServer(dataDir, { log = console } = {}) {
   const checks = new CheckQueue({ store, repo, verifier, config, log });
   verifier.merger = merger;
   verifier.checks = checks;
-  const credits = new Credits({ store });
+  const credits = new Credits({ store, shared });
   return { config, store, repo, project, tasks, regions, quality, trust, credits, verifier, merger, maintenance, getPe, accounts, peers, originals, ghidra, checks };
 }
 
@@ -1797,7 +1800,7 @@ export async function startServer(dataDir, { role = 'all' } = {}) {
       console.error(`publishing the bundled td: ${e.message}`);
     }
     const sweeper = setInterval(() => { try { ctx.tasks.sweepExpired(); ctx.regions.sweepExpired(); } catch (e) { console.error(`lease sweep: ${e.message}`); } }, 60_000);
-    const booker = setInterval(() => { try { ctx.credits.sync(); } catch (e) { console.error(`credits: ${e.message}`); } }, 30_000);
+    const booker = setInterval(() => { try { ctx.accounts.pull(); ctx.credits.sync(); } catch (e) { console.error(`credits: ${e.message}`); } }, 30_000);
     stops.push(() => clearInterval(booker));
     stops.push(() => clearInterval(sweeper));
     server = createApp(ctx);

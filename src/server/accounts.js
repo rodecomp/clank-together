@@ -9,6 +9,7 @@
 import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import { now } from './db.js';
+import { pullAccounts } from './shared-accounts.js';
 
 const scrypt = promisify(crypto.scrypt);
 
@@ -62,8 +63,30 @@ function checkName(name) {
 let dummyHash = null;
 
 export class Accounts {
-  constructor(store) {
-    this.store = store;
+  /** `site` is the project's database; `shared` holds the accounts when several sites share them. */
+  constructor(site, shared = null) {
+    this.site = site;
+    this.shared = shared;
+    this.store = shared ?? site; // where accounts, sessions and tokens live
+  }
+
+  /** Brings this site's copy of shared accounts up to date (a single read when nothing changed). */
+  pull() {
+    if (this.shared) pullAccounts(this.site, this.shared, (id) => this.releaseAll(id));
+  }
+
+  releaseLeases(userId) {
+    return Number(this.site.run(
+      `UPDATE tasks SET state = CASE WHEN best_attempt IS NULL THEN 'open' ELSE 'needs_cleanup' END,
+              lease_user = NULL, lease_expires = NULL, updated_at = ? WHERE lease_user = ? AND state = 'leased'`,
+      now(), userId,
+    ).changes);
+  }
+
+  releaseAll(userId) {
+    this.releaseLeases(userId);
+    this.site.run('DELETE FROM region_claims WHERE user_id = ?', userId);
+    this.site.run('DELETE FROM peer_leases WHERE reviewer_id = ?', userId);
   }
 
   registrationSettings() {
@@ -74,7 +97,7 @@ export class Accounts {
     if (typeof autoApprove !== 'boolean') throw new AccountError(400, 'autoApprove must be a boolean');
     return this.store.tx(() => {
       this.store.setMeta('auto_approve_accounts', autoApprove);
-      this.store.event('registration_settings', adminId, { autoApprove });
+      this.site.event('registration_settings', adminId, { autoApprove });
       return this.registrationSettings();
     });
   }
@@ -91,8 +114,8 @@ export class Accounts {
       const status = autoApprove ? 'active' : 'pending';
       const createdAt = now();
       this.store.run(`INSERT INTO users (name, password_hash, role, status, created_at, approved_at) VALUES (?, ?, 'contributor', ?, ?, ?)`, name, hash, status, createdAt, autoApprove ? createdAt : null);
-      this.store.event('register', null, { name });
-      if (autoApprove) this.store.event('user_approved', null, { name, automatic: true });
+      this.site.event('register', null, { name });
+      if (autoApprove) this.site.event('user_approved', null, { name, automatic: true });
       return { name, status };
     });
   }
@@ -107,7 +130,7 @@ export class Accounts {
     const token = randomToken('tds_');
     this.store.run('INSERT INTO sessions (user_id, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?)', u.id, sha256(token), now(), now() + SESSION_MS);
     this.store.run('DELETE FROM sessions WHERE expires_at < ?', now());
-    this.store.event('login', u.id);
+    this.site.event('login', u.id);
     return { token, maxAgeSeconds: SESSION_MS / 1000, user: this.publicUser(u) };
   }
 
@@ -134,18 +157,23 @@ export class Accounts {
       sha256(token),
       now(),
     );
-    return u ? { ...u, via: 'session' } : null;
+    if (!u) return null;
+    this.pull();
+    return { ...u, via: 'session' };
   }
 
   userByApiToken(token) {
     if (typeof token !== 'string' || !token.startsWith('td_')) return null;
     const row = this.store.get(
-      `SELECT u.id, u.name, u.role, t.id AS token_id, t.last_used_at FROM api_tokens t JOIN users u ON u.id = t.user_id
+      `SELECT u.id, u.name, u.role, t.id AS token_id FROM api_tokens t JOIN users u ON u.id = t.user_id
         WHERE t.token_hash = ? AND t.revoked_at IS NULL AND u.status = 'active'`,
       sha256(token),
     );
     if (!row) return null;
-    if (!row.last_used_at || now() - row.last_used_at > 60_000) this.store.run('UPDATE api_tokens SET last_used_at = ? WHERE id = ?', now(), row.token_id);
+    this.pull();
+    // Last use is the site's own: it shows who works on this project.
+    const used = this.site.get('SELECT last_used_at AS at FROM api_tokens WHERE id = ?', row.token_id)?.at;
+    if (!used || now() - used > 60_000) this.site.run('UPDATE api_tokens SET last_used_at = ? WHERE id = ?', now(), row.token_id);
     return { id: row.id, name: row.name, role: row.role, tokenId: row.token_id, via: 'token' };
   }
 
@@ -157,18 +185,19 @@ export class Accounts {
     if (active >= MAX_TOKENS_PER_USER) throw new AccountError(409, `you already have ${MAX_TOKENS_PER_USER} active tokens; revoke one first`);
     const token = randomToken('td_');
     const r = this.store.run('INSERT INTO api_tokens (user_id, token_hash, label, created_at) VALUES (?, ?, ?, ?)', userId, sha256(token), clean, now());
-    this.store.event('token_created', userId, { token: Number(r.lastInsertRowid), label: clean });
+    this.site.event('token_created', userId, { token: Number(r.lastInsertRowid), label: clean });
     return { id: Number(r.lastInsertRowid), label: clean, token };
   }
 
   listApiTokens(userId) {
-    return this.store.all('SELECT id, label, created_at, last_used_at, revoked_at FROM api_tokens WHERE user_id = ? ORDER BY id DESC', userId);
+    this.pull();
+    return this.site.all('SELECT id, label, created_at, last_used_at, revoked_at FROM api_tokens WHERE user_id = ? ORDER BY id DESC', userId);
   }
 
   revokeApiToken(userId, tokenId) {
     const r = this.store.run('UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL', now(), tokenId, userId);
     if (!Number(r.changes)) throw new AccountError(404, 'no such active token');
-    this.store.event('token_revoked', userId, { token: tokenId });
+    this.site.event('token_revoked', userId, { token: tokenId });
   }
 
   // --- administration
@@ -218,7 +247,7 @@ export class Accounts {
     const u = this.requireUser(name);
     if (u.status !== 'pending') throw new AccountError(409, `${name} is ${u.status}, not pending`);
     this.store.run(`UPDATE users SET status = 'active', approved_by = ?, approved_at = ? WHERE id = ?`, adminId, now(), u.id);
-    this.store.event('user_approved', adminId, { name });
+    this.site.event('user_approved', adminId, { name });
     return this.publicUser({ ...u, status: 'active' });
   }
 
@@ -226,28 +255,34 @@ export class Accounts {
   reject(name, adminId) {
     const u = this.requireUser(name);
     if (u.status !== 'pending') throw new AccountError(409, `${name} is ${u.status}; revoke active accounts instead`);
-    this.store.run('DELETE FROM users WHERE id = ?', u.id);
-    this.store.event('user_rejected', adminId, { name });
+    if (this.shared) this.retire(u);
+    else this.store.run('DELETE FROM users WHERE id = ?', u.id);
+    this.site.event('user_rejected', adminId, { name });
     return { name, rejected: true };
+  }
+
+  /** Closes a shared account for good. Its row stays: any site may have work or credits under its id. */
+  retire(u) {
+    const newName = `deleted_${u.id}`;
+    this.shared.run('DELETE FROM sessions WHERE user_id = ?', u.id);
+    this.shared.run('UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL', now(), u.id);
+    this.shared.run(`UPDATE users SET name = ?, status = 'revoked', password_hash = NULL, revoked_at = ? WHERE id = ?`, newName, now(), u.id);
+    return newName;
   }
 
   /** Locks the account: all API tokens and sessions stop working, leases are released. */
   revoke(name, adminId) {
-    return this.store.tx(() => {
+    const id = this.store.tx(() => {
       const u = this.requireUser(name);
       if (u.role === 'admin' && u.status === 'active' && this.activeAdmins() <= 1) throw new AccountError(409, 'refusing to revoke the last active admin');
       this.store.run(`UPDATE users SET status = 'revoked', revoked_at = ? WHERE id = ?`, now(), u.id);
       this.store.run('UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL', now(), u.id);
       this.store.run('DELETE FROM sessions WHERE user_id = ?', u.id);
-      const released = this.store.run(
-        `UPDATE tasks SET state = CASE WHEN best_attempt IS NULL THEN 'open' ELSE 'needs_cleanup' END,
-                lease_user = NULL, lease_expires = NULL, updated_at = ? WHERE lease_user = ? AND state = 'leased'`,
-        now(),
-        u.id,
-      ).changes;
-      this.store.event('user_revoked', adminId, { name });
-      return { name, status: 'revoked', releasedLeases: Number(released) };
+      return u.id;
     });
+    const releasedLeases = this.releaseLeases(id);
+    this.site.event('user_revoked', adminId, { name });
+    return { name, status: 'revoked', releasedLeases };
   }
 
   /** Re-enables a revoked account. Its old tokens stay revoked; the user creates new ones. */
@@ -255,7 +290,7 @@ export class Accounts {
     const u = this.requireUser(name);
     if (u.status !== 'revoked') throw new AccountError(409, `${name} is ${u.status}`);
     this.store.run(`UPDATE users SET status = 'active', revoked_at = NULL WHERE id = ?`, u.id);
-    this.store.event('user_reinstated', adminId, { name });
+    this.site.event('user_reinstated', adminId, { name });
     return this.publicUser({ ...u, status: 'active' });
   }
 
@@ -265,7 +300,7 @@ export class Accounts {
       const u = this.requireUser(name);
       if (u.role === 'admin' && role !== 'admin' && u.status === 'active' && this.activeAdmins() <= 1) throw new AccountError(409, 'refusing to demote the last active admin');
       this.store.run('UPDATE users SET role = ? WHERE id = ?', role, u.id);
-      this.store.event('user_role', adminId, { name, role });
+      this.site.event('user_role', adminId, { name, role });
       return { name, role };
     });
   }
@@ -278,7 +313,7 @@ export class Accounts {
       const taken = this.store.get('SELECT id FROM users WHERE name = ?', newName); // COLLATE NOCASE
       if (taken && taken.id !== u.id) throw new AccountError(409, `the name ${newName} is taken`);
       this.store.run('UPDATE users SET name = ? WHERE id = ?', newName, u.id);
-      this.store.event('user_renamed', adminId, { from: u.name, to: newName });
+      this.site.event('user_renamed', adminId, { from: u.name, to: newName });
       return { from: u.name, to: newName };
     });
   }
@@ -293,6 +328,12 @@ export class Accounts {
       const u = this.requireUser(name);
       if (u.role === 'admin' && u.status === 'active' && this.activeAdmins() <= 1) throw new AccountError(409, 'refusing to delete the last active admin');
       if (u.id === adminId) throw new AccountError(409, 'you cannot delete your own account here');
+      if (this.shared) {
+        const keptAs = this.retire(u);
+        this.releaseAll(u.id);
+        this.site.event('user_deleted', adminId, { name: u.name, kept: keptAs });
+        return { name: u.name, deleted: true, keptAs };
+      }
       const has = (sql) => !!this.store.get(sql, u.id);
       const work =
         has('SELECT 1 FROM attempts WHERE user_id = ? LIMIT 1') ||
@@ -309,14 +350,14 @@ export class Accounts {
       if (work) {
         const newName = `deleted_${u.id}`;
         this.store.run(`UPDATE users SET name = ?, status = 'revoked', password_hash = NULL, revoked_at = ? WHERE id = ?`, newName, now(), u.id);
-        this.store.event('user_deleted', adminId, { name: u.name, kept: newName });
+        this.site.event('user_deleted', adminId, { name: u.name, kept: newName });
         return { name: u.name, deleted: true, keptAs: newName };
       }
       for (const t of ['credit_ledger', 'game_rounds']) this.store.run(`DELETE FROM ${t} WHERE user_id = ?`, u.id);
       this.store.run('UPDATE events SET user_id = NULL WHERE user_id = ?', u.id);
       this.store.run('UPDATE users SET approved_by = NULL WHERE approved_by = ?', u.id);
       this.store.run('DELETE FROM users WHERE id = ?', u.id);
-      this.store.event('user_deleted', adminId, { name: u.name });
+      this.site.event('user_deleted', adminId, { name: u.name });
       return { name: u.name, deleted: true, keptAs: null };
     });
   }
@@ -325,7 +366,7 @@ export class Accounts {
   async resetPassword(name, adminId) {
     const pw = crypto.randomBytes(12).toString('base64url');
     await this.setPassword(name, pw);
-    this.store.event('password_reset', adminId, { name });
+    this.site.event('password_reset', adminId, { name });
     return { name, password: pw };
   }
 

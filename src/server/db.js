@@ -385,11 +385,47 @@ export function recordFunctionStatus(store, f, unit, { commit, version, effectiv
   );
 }
 
-export class Store {
+/** A SQLite file and the few calls everything goes through. */
+export class Db {
   constructor(file) {
     this.db = new DatabaseSync(file);
     // CLI commands (rebuild, ghidra refresh) write from a second process; wait for their locks.
     this.db.exec('PRAGMA busy_timeout = 15000');
+  }
+
+  tx(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const r = fn();
+      this.db.exec('COMMIT');
+      return r;
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  get(sql, ...p) {
+    return this.db.prepare(sql).get(...p);
+  }
+  all(sql, ...p) {
+    return this.db.prepare(sql).all(...p);
+  }
+  run(sql, ...p) {
+    return this.db.prepare(sql).run(...p);
+  }
+
+  getMeta(key) {
+    return this.get('SELECT value FROM meta WHERE key = ?', key)?.value ?? null;
+  }
+  setMeta(key, value) {
+    this.run('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', key, String(value));
+  }
+}
+
+export class Store extends Db {
+  constructor(file) {
+    super(file);
     this.migrateUsers();
     this.db.exec(SCHEMA);
     this.addColumn('func_status', 'confirmed', 'INTEGER NOT NULL DEFAULT 0');
@@ -583,34 +619,8 @@ export class Store {
     }
   }
 
-  tx(fn) {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const r = fn();
-      this.db.exec('COMMIT');
-      return r;
-    } catch (e) {
-      this.db.exec('ROLLBACK');
-      throw e;
-    }
-  }
-
-  get(sql, ...p) {
-    return this.db.prepare(sql).get(...p);
-  }
-  all(sql, ...p) {
-    return this.db.prepare(sql).all(...p);
-  }
-  run(sql, ...p) {
-    return this.db.prepare(sql).run(...p);
-  }
-
   event(type, userId, data) {
     this.run('INSERT INTO events (at, user_id, type, data) VALUES (?, ?, ?, ?)', now(), userId ?? null, type, data ? JSON.stringify(data) : null);
-  }
-
-  getMeta(key) {
-    return this.get('SELECT value FROM meta WHERE key = ?', key)?.value ?? null;
   }
 
   /** The whole binary's byte match right now, over the functions progress counts. */
@@ -639,9 +649,6 @@ export class Store {
     } catch {
       // A missing point is better than a failed merge.
     }
-  }
-  setMeta(key, value) {
-    this.run('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', key, String(value));
   }
 
   // --- versions and symbols
