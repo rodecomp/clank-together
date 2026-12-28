@@ -11,6 +11,7 @@ services:
       TD_GIT_AUTHOR_EMAIL: ragnarok-clanker
     volumes:
       - data:/var/lib/docker/volumes/rodecomp_data/_data
+      - accounts:/var/lib/clank-accounts
     restart: unless-stopped
     init: true
   worker:
@@ -21,6 +22,7 @@ services:
       TD_GIT_AUTHOR_EMAIL: ragnarok-clanker
     volumes:
       - data:/var/lib/docker/volumes/rodecomp_data/_data
+      - accounts:/var/lib/clank-accounts
       - /var/run/docker.sock:/var/run/docker.sock
     restart: unless-stopped
     init: true
@@ -88,6 +90,10 @@ services:
 volumes:
   data:
     name: rodecomp_data
+    external: true
+  # Accounts and credits shared by the sites (src/server/shared-accounts.js).
+  accounts:
+    name: clank_accounts
     external: true
   forgejo:
     name: rodecomp_forgejo

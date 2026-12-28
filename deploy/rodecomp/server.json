@@ -1,6 +1,10 @@
 {
   "listen": { "host": "0.0.0.0", "port": 8080 },
   "publicUrl": "https://clank.rodecomp.online",
+  "accounts": {
+    "file": "/var/lib/clank-accounts/accounts.sqlite",
+    "site": "rodecomp"
+  },
   "verifyConcurrency": 2,
   "peerReviewFirstAt": 500,
   "remoteChecks": false,
