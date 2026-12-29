@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:shared-accounts-15c65f8
+    image: rodecomp/server:skipped-regressions-a23df6d
   worker:
-    image: rodecomp/server:shared-accounts-15c65f8
+    image: rodecomp/server:skipped-regressions-a23df6d
