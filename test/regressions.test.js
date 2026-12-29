@@ -181,6 +181,61 @@ test('a skipped function may be removed, but its linked copy may not get worse',
   assert.deepEqual(v.regressions(check()), []);
 });
 
+// fn_05593: the exact copy left its unit and the linker went on to a 51% one in a unit the batch
+// never compiled.
+function copiesFixture(t, status, file) {
+  const v = baselineFixture(t);
+  const { store } = v;
+  v.project = { compile: { units: { 'a.cpp': {}, 'b.cpp': {}, 'c.cpp': {} } } };
+  v.repo.git = () => '';
+  const { symbol } = store.ensureSymbol({ kind: 'function', versionId: 'one', addr: 0x401000, size: 8 });
+  store.run('UPDATE symbols SET decorated = ? WHERE id = ?', '?f@@YAXXZ', symbol.id);
+  store.run('INSERT INTO func_status (symbol_id, file, status, score, commit_hash, updated_at) VALUES (?, ?, ?, ?, ?, 0)', symbol.id, file, status, status === 'exact' ? 1 : 0.5, 'c0ffee');
+  const defines = (unit) => store.run('INSERT INTO unit_defs (unit, decorated) VALUES (?, ?)', unit, '?f@@YAXXZ');
+  const unit = (name, ...copies) => ({ file: name, compiled: true, defined: copies.map(() => '?f@@YAXXZ'),
+    functions: copies.map(([s, score]) => ({ id: symbol.id, symbol: '?f@@YAXXZ', implicit: true, file: 'x.h', status: s, score })) });
+  return { v, id: symbol.id, defines, unit };
+}
+
+test('the unit whose copy takes over is compiled, and its copy may not be worse', (t) => {
+  const { v, id, defines, unit } = copiesFixture(t, 'exact', 'a.cpp');
+  defines('a.cpp');
+  defines('c.cpp');
+  const dropped = { units: [unit('a.cpp')] };
+  assert.deepEqual(v.unmeasuredOwners(dropped), ['c.cpp']);
+  assert.deepEqual(v.unmeasuredOwners({ units: [unit('a.cpp', ['exact', 1])] }), [], 'the linked copy stays');
+  const worse = { units: [...dropped.units, unit('c.cpp', ['mismatch', 0.514])] };
+  assert.deepEqual(v.unmeasuredOwners(worse), []);
+  assert.deepEqual(v.regressions(worse).map((r) => [r.id, r.now]), [[id, 'mismatch']]);
+  assert.deepEqual(v.regressions({ units: [...dropped.units, unit('c.cpp', ['exact', 1])] }), []);
+});
+
+test('deleting the linked unit hands over to the next copy', (t) => {
+  const { v, id, defines, unit } = copiesFixture(t, 'exact', 'a.cpp');
+  defines('a.cpp');
+  defines('c.cpp');
+  const files = { 'a.cpp': null, 'b.cpp': '' };
+  assert.deepEqual(v.unmeasuredOwners({ units: [unit('b.cpp')] }, files), ['c.cpp']);
+  assert.deepEqual(v.regressions({ units: [unit('b.cpp'), unit('c.cpp', ['mismatch', 0.5])] }, files).map((r) => r.id), [id]);
+});
+
+test('a new copy earlier in link order is judged although the recorded unit was not compiled', (t) => {
+  const { v, id, defines, unit } = copiesFixture(t, 'exact', 'c.cpp');
+  defines('c.cpp');
+  assert.deepEqual(v.regressions({ units: [unit('a.cpp', ['mismatch', 0.9])] }).map((r) => r.id), [id]);
+  assert.deepEqual(v.regressions({ units: [unit('a.cpp', ['exact', 1])] }), []);
+});
+
+test('a stale record is refreshed from the unit main links, not only the recorded one', async (t) => {
+  const { v, defines, unit } = copiesFixture(t, 'exact', 'c.cpp');
+  defines('a.cpp');
+  defines('c.cpp');
+  let measured;
+  v.remeasure = async (files) => { measured = files; return 1; };
+  await v.refreshBaselines({ units: [unit('a.cpp', ['mismatch', 0.5])] }, {}, 'stale');
+  assert.deepEqual(measured, ['c.cpp', 'a.cpp']);
+});
+
 // A function whose annotation an older merge removed from main (its record still says exact)
 // is not "removed" by every later submission of the unit it was recorded at.
 test('a function main no longer annotates is no regression', () => {

@@ -23,7 +23,7 @@ import { className } from './grouping.js';
 import { now, hardReferenceConflicts, recordFunctionStatus } from './db.js';
 import { returnBatch, batchAttempts, settleBatch, holdFor, finishMatched, AUTHOR_HOLD_MS } from './batches.js';
 import { analyzeInWorkers, bindGlobalsInWorkers } from './analyze.js';
-import { linkedLookup } from './linked.js';
+import { linkedLookup, linkOrder } from './linked.js';
 import { foldedErrors } from '../shared/folded.js';
 import { virtualizedChanges } from '../shared/virtualized.js';
 import { x86InsnLength } from '../shared/x86len.js';
@@ -498,7 +498,8 @@ export class Verifier {
   // onlyUnits: compile exactly these units (a merge recompiling what changed since verification).
   // targets: the functions being judged; the units that emit them are compiled too (a header's inline
   // function exists only in units that use it; a Win32/ copy is compiled out of the x64 build).
-  async check(files, jobName, { allUnits = false, timeoutMs = null, dependents = true, lint = true, onlyUnits = null, targets = null, cachedUnits = [], unitOrder = null } = {}) {
+  // extraUnits: compiled on top of the selected ones (the units whose copies take over, see below).
+  async check(files, jobName, { allUnits = false, timeoutMs = null, dependents = true, lint = true, onlyUnits = null, targets = null, cachedUnits = [], unitOrder = null, extraUnits = [] } = {}) {
     const changedHeaders = Object.keys(files).filter((f) => !isUnit(f));
     const submittedUnits = Object.keys(files).filter((f) => isUnit(f) && files[f] !== null);
     const units = new Set(onlyUnits ?? submittedUnits);
@@ -559,6 +560,8 @@ export class Verifier {
       }
     }
 
+    for (const u of extraUnits) units.add(u);
+
     const v = this.store.currentVersion();
     const symbols = this.store.symbolMap(v.id);
     const nameIndex = this.store.nameIndex();
@@ -593,6 +596,14 @@ export class Verifier {
       if (check.units.length) {
         const hits = check.units.filter((u) => u.cached).length;
         this.log.info(`${jobName}: built ${check.units.length} unit(s) in ${((Date.now() - started) / 1000).toFixed(1)}s, ${hits} from the compile cache`);
+      }
+      // The linker would now keep copies from units outside this selection: they are measured too.
+      // Checked again as a whole, so every unit is compared against the same names (the compile
+      // cache holds what was just built).
+      const takingOver = onlyUnits || allUnits ? [] : this.unmeasuredOwners(check, files);
+      if (takingOver.length) {
+        this.log.info(`${jobName}: also compiling ${takingOver.join(', ')}, whose copies the linker would keep`);
+        return await this.check(files, jobName, { timeoutMs, dependents, lint, targets, cachedUnits, extraUnits: [...extraUnits, ...takingOver] });
       }
       // Reconciliation mutates statuses; retries must start with compiler analysis, not a prior
       // batch-wide upgrade whose supporting unit may have changed.
@@ -772,7 +783,7 @@ export class Verifier {
   }
 
   /** Prefer a child's expanded retry evidence; a parent's verification is only a fallback. */
-  async mergeCheck(batch, files, fromBatch = batch) {
+  async mergeCheck(batch, files, fromBatch = batch, extraUnits = []) {
     const snapshot = this.checkSnapshot(files);
     let saved = null;
     const required = new Set();
@@ -790,7 +801,7 @@ export class Verifier {
         break;
       } catch { /* Unknown/legacy provenance is a cache miss. */ }
     }
-    for (const file of Object.keys(files).filter(isUnit)) required.add(file);
+    for (const file of [...Object.keys(files).filter(isUnit), ...extraUnits]) required.add(file);
     // Verification may have compiled a template/inline emitter outside the submitted units.
     // Its old results are not reusable without provenance, but its coverage is still required.
     const verifiedUnits = JSON.parse(fromBatch.result_json ?? '{}').check;
@@ -855,7 +866,13 @@ export class Verifier {
         changedHeaders: Object.keys(files).filter((f) => !isUnit(f)), cacheSnapshot: snapshot, reused: saved.check.units.length, compiled: 0 };
     }
     this.rememberCheck(batch.id, result);
-    return result;
+    const takingOver = this.unmeasuredOwners(result.check, files);
+    if (!takingOver.length) return result;
+    if (this.repo.head() !== snapshot.head) return { ...result, retryRequired: true };
+    this.log.info(`merge-${batch.id}: also compiling ${takingOver.join(', ')}, whose copies the linker would keep`);
+    const whole = await this.mergeCheck(batch, files, fromBatch, [...extraUnits, ...takingOver]);
+    const compiled = Math.min(whole.check.units.length, result.compiled + whole.compiled);
+    return { ...whole, compiled, reused: whole.check.units.length - compiled };
   }
 
   // The comparison itself is the durable queue: size corrections can arrive from another
@@ -890,7 +907,34 @@ export class Verifier {
     if (check.units.some((u) => !u.compiled || u.timedOut)) return 0;
     const found = this.regressions(check, files);
     if (!found.length) return 0;
-    return this.remeasure(found.map((r) => r.file), `baseline-${jobName}`);
+    // Also the unit whose copy main links now: the record may still name another one.
+    const linkedOf = linkedLookup(this.store, this.project);
+    return this.remeasure(found.flatMap((r) => [r.file, linkedOf(r.id, null)]).filter(Boolean), `baseline-${jobName}`);
+  }
+
+  /** Units `files` deletes: they define nothing once the change is merged. */
+  deletedUnits(files) {
+    return Object.keys(files).filter((f) => isUnit(f) && files[f] === null);
+  }
+
+  /**
+   * Units `check` did not compile whose copy of a function the linker would keep once the change
+   * is merged, although the function is recorded at a unit the check compiled or the change
+   * deletes: the change drops the linked copy, and another unit's, perhaps worse, takes over.
+   */
+  unmeasuredOwners(check, files = {}) {
+    if (!linkOrder(this.project) || check.units.some((u) => !u.compiled || u.timedOut)) return [];
+    const gone = this.deletedUnits(files);
+    const compiled = new Set(check.units.map((u) => u.file));
+    const replaced = new Set([...compiled, ...gone]);
+    const linkedOf = linkedLookup(this.store, this.project, check, gone);
+    const out = new Set();
+    for (const row of this.store.all('SELECT symbol_id, file FROM func_status')) {
+      if (!replaced.has(row.file)) continue;
+      const owner = linkedOf(row.symbol_id, null);
+      if (owner && !compiled.has(owner)) out.add(owner);
+    }
+    return [...out].sort();
   }
 
   /**
@@ -946,14 +990,15 @@ export class Verifier {
    * `moves` (new path -> old path) counts a moved unit's functions, still recorded under the old
    * path, as compiled. A revision of a function may not lower its own score either. */
   regressions(check, files = {}, moves = new Map()) {
-    const linkedOf = linkedLookup(this.store, this.project, check);
+    const linkedOf = linkedLookup(this.store, this.project, check, this.deletedUnits(files));
     const best = bestResults(check, null, linkedOf);
     const results = new Map([...best].map(([id, b]) => [id, b.f]));
     const compiledFiles = new Set(check.units.flatMap((u) => (moves.has(u.file) ? [u.file, moves.get(u.file)] : [u.file])));
     const compiledUnits = new Set(check.units.filter((u) => u.compiled).map((u) => u.file));
     const out = [];
     for (const row of this.store.all(`SELECT symbol_id, file, status, score, confirmed, symbol_id IN (SELECT symbol_id FROM tasks WHERE state = 'skipped') AS skipped FROM func_status WHERE status IN ('exact', 'match_unresolved', 'mismatch')`)) {
-      if (!compiledFiles.has(row.file)) continue;
+      // Recorded at a unit this check did not compile, unless the linker now keeps a copy it did.
+      if (!compiledFiles.has(row.file) && !best.get(row.symbol_id)?.linked) continue;
       // The copy the linker keeps comes from a unit this check did not compile: the record stays.
       const owner = results.has(row.symbol_id) ? null : linkedOf(row.symbol_id, null);
       if (owner && !compiledUnits.has(owner)) continue;

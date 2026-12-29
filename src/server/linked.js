@@ -165,12 +165,13 @@ function bumpRevision(store) {
 /**
  * decorated name -> the unit whose copy the linker keeps (null: unknown). The units `check`
  * compiled count with what they define in it (also before it is stored); the others with what
- * main recorded. Each name is looked up once.
+ * main recorded. `gone` lists units the change deletes, which define nothing any more. Each name
+ * is looked up once.
  */
-export function linkedOwners(store, project, check = null) {
+export function linkedOwners(store, project, check = null, gone = []) {
   const order = linkOrder(project);
   if (!order) return () => null;
-  const fresh = new Set();
+  const fresh = new Set(gone);
   const definedHere = new Map();
   for (const u of definingUnits(check)) {
     fresh.add(u.file);
@@ -196,9 +197,9 @@ export function linkedOwners(store, project, check = null) {
  * (id, decorated) -> linked unit, for bestResults: a copy without a bound name falls back to the
  * function's recorded decorated name.
  */
-export function linkedLookup(store, project, check = null) {
+export function linkedLookup(store, project, check = null, gone = []) {
   if (!linkOrder(project)) return () => null;
-  const owners = linkedOwners(store, project, check);
+  const owners = linkedOwners(store, project, check, gone);
   return (id, decorated) => owners(decorated ?? store.get('SELECT decorated FROM symbols WHERE id = ?', id)?.decorated ?? null);
 }
 

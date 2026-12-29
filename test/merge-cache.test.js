@@ -122,6 +122,17 @@ test('split children retain their own retries without overwriting parent provena
   assert.deepEqual(decodeCheck(f.rows.get(2).check_json).cacheSnapshot.overrides, childFiles);
 });
 
+test('a merge also compiles the unit whose copy takes over, once', async (t) => {
+  const f = fixture(t);
+  const files = { 'src/a.cpp': 'int a = 2;\n' };
+  f.verifier.unmeasuredOwners = (check) => (check.units.some((u) => u.file === 'src/b.cpp') ? [] : ['src/b.cpp']);
+  const first = await f.verifier.mergeCheck({ id: 1 }, files);
+  assert.deepEqual(first.check.units.map((u) => u.file).sort(), f.units);
+  assert.deepEqual(f.calls, [['src/a.cpp'], ['src/b.cpp']]);
+  assert.deepEqual([first.compiled, first.reused], [2, 0]);
+  assert.equal((await f.verifier.mergeCheck({ id: 1 }, files)).compiled, 0, 'the retry keeps both');
+});
+
 test('failed units retry and legacy or unknown provenance never becomes a hit', async (t) => {
   const f = fixture(t);
   f.failures.add('src/a.cpp');

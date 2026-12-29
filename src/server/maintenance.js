@@ -245,7 +245,14 @@ export class Maintenance {
     };
     const requeue = () => ({ state: 'queued', result: { note: 'main or comparison inputs changed while verifying; checking again', ...(forced && { forced: true }) } });
     if (staleCheck()) return requeue();
-    const regressions = this.verifier.regressions(check, merged.files, moves);
+    // Link order as it will be: a moved unit under its new path.
+    if (moves.size) this.project.compile.units = movedListing;
+    let regressions;
+    try {
+      regressions = this.verifier.regressions(check, merged.files, moves);
+    } finally {
+      if (moves.size) this.project.compile.units = listedBefore;
+    }
     if (regressions.length && !forced) return back(`breaks ${regressions.length} function(s) that matched before`, { regressions });
     const changed = await this.changedFunctions(check, merged.files, startHead, moves);
     if (staleCheck()) return requeue();

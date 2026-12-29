@@ -96,6 +96,8 @@ the change removes (LNK2019, `missingDefinitions`), typically an `extern templat
 explicit instantiation in another unit. Refusing a new template reference that no unit ever
 defined needs a record of all of main: run `td-server rebuild` once after upgrading. Until then
 only removed definitions are caught, and only for users in recompiled units or units recorded since.
+When a change makes the linker keep a function's copy from another unit (it drops the copy linked so
+far, or deletes that unit), that unit is compiled as well and its copy may not score lower.
 Worker logs report units reused/compiled; see `docs/productivity.md` for measured behavior.
 
 ## Layout
