@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:batch-count-b19d382
+    image: rodecomp/server:shared-accounts-15c65f8
   worker:
-    image: rodecomp/server:batch-count-b19d382
+    image: rodecomp/server:shared-accounts-15c65f8
