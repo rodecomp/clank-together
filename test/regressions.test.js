@@ -162,6 +162,25 @@ test('a lower score is a regression, also for the revised function', () => {
   assert.deepEqual(found.map((r) => r.was), ['peer-confirmed', 'peer-confirmed', 'exact', 'mismatch']);
 });
 
+// Library templates pinned in a linkage prelude are skipped tasks: batches 44013 and 44264 lowered
+// one from exact to 71% unnoticed. Only removing a skipped function is free.
+test('a skipped function may be removed, but its linked copy may not get worse', (t) => {
+  const v = baselineFixture(t);
+  const { store, unit } = v;
+  v.project = { compile: { units: { [unit]: {} } } };
+  v.repo.git = () => '';
+  const { symbol } = store.ensureSymbol({ kind: 'function', versionId: 'one', addr: 0x401000, size: 8 });
+  store.run('UPDATE symbols SET decorated = ? WHERE id = ?', '?f@@YAXXZ', symbol.id);
+  store.run('INSERT INTO func_status (symbol_id, file, status, score, commit_hash, updated_at) VALUES (?, ?, ?, 1, ?, 0)', symbol.id, unit, 'exact', 'c0ffee');
+  store.run("INSERT INTO tasks (symbol_id, type, state, updated_at) VALUES (?, 'function', 'skipped', 0)", symbol.id);
+  const check = (...functions) => ({ units: [{ file: unit, compiled: true, defined: functions.map((f) => f.symbol), functions }] });
+  const copy = (status, score) => ({ id: symbol.id, symbol: '?f@@YAXXZ', implicit: true, file: 'prelude/other.h', status, score });
+  assert.deepEqual(v.regressions(check(copy('mismatch', 0.7119))).map((r) => [r.id, r.was, r.now]), [[symbol.id, 'exact', 'mismatch']]);
+  assert.deepEqual(v.regressions(check(copy('exact', 1))), []);
+  assert.deepEqual(v.regressions(check(copy('missing', 0))), []);
+  assert.deepEqual(v.regressions(check()), []);
+});
+
 // A function whose annotation an older merge removed from main (its record still says exact)
 // is not "removed" by every later submission of the unit it was recorded at.
 test('a function main no longer annotates is no regression', () => {

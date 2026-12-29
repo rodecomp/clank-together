@@ -286,7 +286,9 @@ test('removing the annotation of a skipped function is not a regression', () => 
   try {
     assert.deepEqual(ctx.verifier.regressions(check).map((r) => r.id), ['fn_00002'], 'a confirmed function moving away from the original is a regression');
     ctx.store.run(`UPDATE tasks SET state = 'skipped' WHERE id = ?`, task.id);
-    assert.deepEqual(ctx.verifier.regressions(check), [], 'not once it is skipped as needing no decompilation');
+    assert.deepEqual(ctx.verifier.regressions(check).map((r) => r.id), ['fn_00002'], 'also when skipped, while its code is still measured');
+    check.units[0].functions = [];
+    assert.deepEqual(ctx.verifier.regressions(check), [], 'a skipped function may lose its annotation');
   } finally {
     ctx.store.run(`UPDATE tasks SET state = ? WHERE id = ?`, task.state, task.id);
     ctx.store.run(`DELETE FROM func_status`);

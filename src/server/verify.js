@@ -952,13 +952,16 @@ export class Verifier {
     const compiledFiles = new Set(check.units.flatMap((u) => (moves.has(u.file) ? [u.file, moves.get(u.file)] : [u.file])));
     const compiledUnits = new Set(check.units.filter((u) => u.compiled).map((u) => u.file));
     const out = [];
-    // An accepted "no decompile" claim retires the function: removing its old annotation is the fix.
-    for (const row of this.store.all(`SELECT symbol_id, file, status, score, confirmed FROM func_status WHERE status IN ('exact', 'match_unresolved', 'mismatch') AND symbol_id NOT IN (SELECT symbol_id FROM tasks WHERE state = 'skipped')`)) {
+    for (const row of this.store.all(`SELECT symbol_id, file, status, score, confirmed, symbol_id IN (SELECT symbol_id FROM tasks WHERE state = 'skipped') AS skipped FROM func_status WHERE status IN ('exact', 'match_unresolved', 'mismatch')`)) {
       if (!compiledFiles.has(row.file)) continue;
       // The copy the linker keeps comes from a unit this check did not compile: the record stays.
       const owner = results.has(row.symbol_id) ? null : linkedOf(row.symbol_id, null);
       if (owner && !compiledUnits.has(owner)) continue;
       const now_ = results.get(row.symbol_id);
+      // A skipped function (an accepted "no decompile" claim, or a library template pinned in a
+      // linkage prelude) may lose its annotation or its code, but a copy that is still linked
+      // counts in the project's score like any other and may not get worse.
+      if (row.skipped && (!now_ || now_.status === STATUS.MISSING || now_.status === STATUS.NO_ADDRESS)) continue;
       // Exact and match_unresolved are the same bytes: whether a referenced label resolves depends
       // on which other units this check compiled, not on the change.
       const rank = (s) => (s === STATUS.UNRESOLVED ? RANK[STATUS.EXACT] : RANK[s]);
