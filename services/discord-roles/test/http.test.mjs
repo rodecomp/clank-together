@@ -7,7 +7,7 @@ import { loadConfig } from '../config.mjs';
 
 const ENV = {
   PUBLIC_URL: 'https://roles.example', DISCORD_CLIENT_ID: '123456789012345678', DISCORD_CLIENT_SECRET: 'private-client-secret',
-  TOKEN_ENCRYPTION_KEY: 'ab'.repeat(32), SOURCE_DB_PATH: './source/td.sqlite', STATE_DB_PATH: './state/roles.sqlite',
+  TOKEN_ENCRYPTION_KEY: 'ab'.repeat(32), SOURCE_DB_PATH: './source/accounts.sqlite', STATE_DB_PATH: './state/roles.sqlite',
 };
 const config = loadConfig(ENV);
 const SESSION = '__Host-clank_roles_session';

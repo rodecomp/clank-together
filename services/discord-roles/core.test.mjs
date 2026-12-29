@@ -21,7 +21,8 @@ async function fixture(t, overrides = {}) {
     PRAGMA journal_mode = WAL;
     CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL COLLATE NOCASE, status TEXT NOT NULL);
     CREATE TABLE credit_ledger (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, amount INTEGER NOT NULL,
-      reason TEXT NOT NULL, ref TEXT, created_at INTEGER NOT NULL);
+      reason TEXT NOT NULL, ref TEXT, created_at INTEGER NOT NULL, site TEXT NOT NULL DEFAULT '', site_row INTEGER,
+      UNIQUE (user_id, reason, ref, site));
     INSERT INTO users VALUES (1, 'Alice', 'active'), (2, 'Bob', 'active'), (3, 'Pending', 'pending');
   `);
   let time = 1_900_000_000_000;
@@ -143,6 +144,15 @@ test('source reads committed WAL earnings, not game balance, grants, bailouts or
     .run(2, 9007199254740993n, 'identical', f.time);
   assert.equal(f.core.getSourceUser(2).credits, '9007199254740993');
   assert.equal(f.source.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().length, 2);
+});
+
+test('credits add up the earnings of every site, even when their refs coincide', async (t) => {
+  const f = await fixture(t);
+  const insert = f.source.prepare('INSERT INTO credit_ledger (user_id, amount, reason, ref, created_at, site, site_row) VALUES (1, ?, ?, ?, ?, ?, ?)');
+  insert.run(33183, 'review', 'review:1', f.time, 'rodecomp', 1);
+  insert.run(6792, 'review', 'review:1', f.time, 'zonedecomp', 1);
+  insert.run(9569, 'review', 'review:1', f.time, 'zonedecomp-0323', 1);
+  assert.equal(f.core.getSourceUser(1).credits, '49544');
 });
 
 test('one-time Clank bearer verification maps the existing name-only /api/me and never persists its token', async (t) => {

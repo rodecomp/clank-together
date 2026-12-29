@@ -4,9 +4,9 @@ A standalone Node 24 service that verifies a Clank account once, connects its ow
 
 ## What counts
 
-The only source is the read-only Clank SQLite `credit_ledger`: positive earnings for `identical`, `confirmed`, `skip`, `submitted`, and `review`. Bets, payouts, bailouts and other ledger reasons do not count. Spending credits does not reduce this total. The running Clank application remains responsible for booking its own ledger; this service never books awards or writes to that database.
+The only source is the `credit_ledger` of the accounts database shared by all Clank sites (`accounts.sqlite`), opened read-only. It adds up every site's positive earnings for `identical`, `confirmed`, `skip`, `submitted`, and `review`. Bets, payouts, bailouts and other ledger reasons do not count. Spending credits does not reduce this total. Each Clank site books its own earnings and copies them to the shared ledger; this service never books awards or writes to that database.
 
-Discord receives metadata key `credits` as a decimal string, type **2 / INTEGER_GREATER_THAN_OR_EQUAL**, with name **Credits** and description **Lifetime contribution credits on rodecomp.online**. The platform name is **rodecomp.online**.
+Discord receives metadata key `credits` as a decimal string, type **2 / INTEGER_GREATER_THAN_OR_EQUAL**, with name **Credits** and description **Lifetime contribution credits across all Clank sites**. The platform name is **rodecomp.online**.
 
 | Hierarchy, highest first | Credits requirement | Color | Display separately |
 | --- | ---: | --- | --- |
@@ -47,7 +47,7 @@ Native POST forms require `Referrer-Policy: same-origin` so browsers retain the 
 | `TOKEN_ENCRYPTION_KEY` | Required 32 random bytes, encoded as 64 hex characters or canonical padded base64. AES-256-GCM protects stored OAuth access and refresh tokens. |
 | `DISCORD_REDIRECT_URI` | Normally omitted: derived as `PUBLIC_URL/api/discord/callback`. If supplied it must match exactly. |
 | `CLANK_API_URL` | Clank HTTPS origin, default `https://rodecomp.online`; verification calls its existing `/api/me`. |
-| `SOURCE_DB_PATH` | Required path to the existing Clank SQLite database, opened read-only. Compose sets `/source/td.sqlite`. |
+| `SOURCE_DB_PATH` | Required path to the shared Clank accounts database, opened read-only. Compose sets `/source/accounts.sqlite`. Do not use a site's `td.sqlite`: it only has that site's credits. |
 | `STATE_DB_PATH` | Separate service SQLite file, default `./data/roles.sqlite`. Compose sets `/state/roles.sqlite`. Must not equal the source path. |
 | `SYNC_INTERVAL_SECONDS` | Default 60, range 10–86400. Schedules synchronization; persisted retry/rate-limit deadlines still apply. |
 | `HOST`, `PORT` | Local Node defaults `127.0.0.1:19581`; container listens on `0.0.0.0:19581`, published only to host loopback. |
@@ -69,11 +69,11 @@ curl --fail http://127.0.0.1:19581/healthz
 
 This Compose file has its own project name, `clank-discord-roles`, its own `state` volume and `roles` bridge network. It does not join the existing application network or mount the Docker socket. It runs as UID/GID **1000:1000**, with a read-only container root filesystem, dropped capabilities, `no-new-privileges`, bounded resources, a small `/tmp` tmpfs and the one writable state volume. The image copies only explicit runtime files; `.env` and tests are excluded from the build context. Public Clank and Discord API requests leave through its own bridge network.
 
-The only shared resource is external volume **`rodecomp_data`**, mounted **read-only** at `/source`. This volume must already exist; the service will not create or migrate the Clank source database. Its own state volume is automatically initialized with a writable `/state` directory for the non-root user.
+The only shared resource is external volume **`clank_accounts`**, mounted **read-only** at `/source`. This volume must already exist; the service will not create or migrate the Clank source database. Its own state volume is automatically initialized with a writable `/state` directory for the non-root user.
 
-**Read-only is an integrity boundary, not a confidentiality boundary.** Mounting the complete `rodecomp_data` volume grants this container visibility into every file readable by UID/GID 1000, potentially including source code, account records and configuration secrets. Treat this service and its image as trusted. Review the volume’s file permissions before deployment and do not make the volume world-readable or recursively change its ownership. If your policy forbids this visibility, arrange an explicitly approved narrower read-only directory containing the live database and its WAL/SHM sidecars, then adjust only this service’s source mount/path.
+**Read-only is an integrity boundary, not a confidentiality boundary.** Mounting the `clank_accounts` volume lets this container read the whole accounts database, including password, session and API token hashes. Treat this service and its image as trusted. Review the volume’s file permissions before deployment and do not make the volume world-readable or recursively change its ownership.
 
-The service UID needs directory traversal and read permission on `td.sqlite`, `td.sqlite-wal` and `td.sqlite-shm` when those files exist. A live WAL database may require existing readable shared-memory sidecars; mounting only `td.sqlite`, using `immutable=1`, copying a live database without SQLite backup semantics, or making the source writable is **not** a safe workaround. Have the source-volume administrator grant narrowly scoped group/ACL access consistent with the writer’s future sidecar permissions. The source writer must remain responsible for its SQLite WAL lifecycle. Readiness stays unhealthy if source reads fail.
+The service UID needs directory traversal and read permission on `accounts.sqlite`, `accounts.sqlite-wal` and `accounts.sqlite-shm` when those files exist. A live WAL database may require existing readable shared-memory sidecars; mounting only `accounts.sqlite`, using `immutable=1`, copying a live database without SQLite backup semantics, or making the source writable is **not** a safe workaround. Have the source-volume administrator grant narrowly scoped group/ACL access consistent with the writer’s future sidecar permissions. The source writer must remain responsible for its SQLite WAL lifecycle. Readiness stays unhealthy if source reads fail.
 
 Proxy a dedicated hostname to `127.0.0.1:19581`. A host-side Caddy example is:
 

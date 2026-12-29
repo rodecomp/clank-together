@@ -12,7 +12,7 @@ services:
       DISCORD_REDIRECT_URI: ${DISCORD_REDIRECT_URI:-}
       TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:?Set TOKEN_ENCRYPTION_KEY}
       CLANK_API_URL: ${CLANK_API_URL:-https://rodecomp.online}
-      SOURCE_DB_PATH: /source/td.sqlite
+      SOURCE_DB_PATH: /source/accounts.sqlite
       STATE_DB_PATH: /state/roles.sqlite
       SYNC_INTERVAL_SECONDS: ${SYNC_INTERVAL_SECONDS:-60}
       HOST: 0.0.0.0
@@ -47,7 +47,7 @@ services:
 volumes:
   state:
   source:
-    name: rodecomp_data
+    name: clank_accounts
     external: true
 networks:
   roles:

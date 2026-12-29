@@ -74,7 +74,7 @@ test('setup preserves unrelated metadata and registers the exact credits compara
   const write = f.calls.find((call) => call.method === 'PUT');
   assert.deepEqual(write.body, [{ type: 7, key: 'other', name: 'Other', description: 'Unrelated field' }, METADATA]);
   assert.equal(METADATA.type, 2);
-  assert.equal(METADATA.description, 'Lifetime contribution credits on rodecomp.online');
+  assert.equal(METADATA.description, 'Lifetime contribution credits across all Clank sites');
   assert.ok(f.calls.every((call) => !call.route.includes('/guilds/')));
 });
 

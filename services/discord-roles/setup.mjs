@@ -1,7 +1,7 @@
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
-export const METADATA = Object.freeze({ type: 2, key: 'credits', name: 'Credits', description: 'Lifetime contribution credits on rodecomp.online' });
+export const METADATA = Object.freeze({ type: 2, key: 'credits', name: 'Credits', description: 'Lifetime contribution credits across all Clank sites' });
 export const TIERS = Object.freeze([
   { name: 'Arch Angeling', minimum: 100000, color: 0x00D2D3 },
   { name: 'Ghostring', minimum: 50000, color: 0xA29BFE },
