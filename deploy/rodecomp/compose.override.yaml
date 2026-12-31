@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:linked-switch-8e9ba80
+    image: rodecomp/server:config-reshape-59c10fc
   worker:
-    image: rodecomp/server:linked-switch-8e9ba80
+    image: rodecomp/server:config-reshape-59c10fc
