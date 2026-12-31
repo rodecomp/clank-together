@@ -102,6 +102,48 @@ test('units whose functions named their references are measured again, also when
   assert.deepEqual(calls, [['a.cpp', 'b.cpp']]);
 });
 
+test('a second measurement discarded because main moved is made again when the worker is idle', async (t) => {
+  const { store, dir } = await fixture(t);
+  const v = new Verifier({ store, config: { dataDir: dir }, project: {} });
+  let head = 'one';
+  v.repo = { head: () => head };
+  v.inputsChanged = () => false;
+  const calls = [];
+  v.check = async (_files, _job, { onlyUnits }) => {
+    calls.push(onlyUnits);
+    if (calls.length === 1) head = 'two';
+    return { check: { units: onlyUnits.map((file) => ({ file, compiled: true, functions: [] })), annotationErrors: [] }, rec: { conflicts: [], unknown: [] } };
+  };
+  const unresolved = { units: [{ file: 'src/a.cpp', compiled: true, functions: [{ status: 'match_unresolved' }] }] };
+  assert.equal(await v.remeasureUnresolved(unresolved, 'merge-1'), 0);
+  assert.equal(v.baselineAt.size, 0, 'nothing recorded for the commit main left');
+  v.pump();
+  while (v.running) await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, [['src/a.cpp'], ['src/a.cpp']]);
+  assert.equal(v.baselineAt.get('src/a.cpp'), 'current:two');
+  v.pump();
+  assert.equal(v.running, 0, 'measured once more, not again and again');
+  assert.equal(calls.length, 2);
+});
+
+test('an owed unit that does not build leaves the others owed', async (t) => {
+  const { store, dir } = await fixture(t);
+  const v = new Verifier({ store, config: { dataDir: dir }, project: {}, log: { info() {}, error() {} } });
+  v.repo = { head: () => 'one' };
+  v.inputsChanged = () => false;
+  const calls = [];
+  v.check = async (_files, _job, { onlyUnits }) => {
+    calls.push(onlyUnits);
+    return { check: { units: onlyUnits.map((file) => ({ file, compiled: file !== 'src/bad.cpp', functions: [] })), annotationErrors: [] }, rec: { conflicts: [], unknown: [] } };
+  };
+  v.owedUnits = new Set(['src/bad.cpp', 'src/good.cpp']);
+  for (let i = 0; i < 3; i++) {
+    v.pump();
+    while (v.running) await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.deepEqual(calls, [['src/bad.cpp', 'src/good.cpp'], ['src/good.cpp']]);
+});
+
 test('decorated corrections require maintainer authorization and session CSRF', async (t) => {
   const f = await fixture(t);
   const before = f.state();

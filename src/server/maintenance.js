@@ -4,12 +4,14 @@
 // text, dropped annotations, undefined declarations, a compile of every unit the change can
 // affect) and merge only when no function's compiled code changes: a change to compiled code is
 // function work and needs its task. The merge records what it compiled, like any other merge.
+// An admin's change to the compile settings compiles every unit it reshapes; a batch of nothing but
+// configuration may change their code, as long as no function's score gets lower.
 
 import { HttpError } from './http.js';
 import { now } from './db.js';
 import { hasRole } from './accounts.js';
 import { lintSubmission } from '../shared/lint.js';
-import { isUnit, addUnitsToCompileCommands, removeUnitsFromCompileCommands, movedUnits, withMovedUnits, loadProject, projectConfigPaths } from '../shared/project.js';
+import { isUnit, addUnitsToCompileCommands, removeUnitsFromCompileCommands, movedUnits, withMovedUnits, loadProject, projectConfigPaths, reshapedUnits, checkShape } from '../shared/project.js';
 import { bestResults, BuildRetryError, compilerCrashed, deferBuild, clearBuildRetry, boundAddresses, virtualizedSummary } from './verify.js';
 import { resolvedEffectiveHash, resolvedEffectiveParts, hashEffectiveParts } from '../shared/compare.js';
 import { foldedErrors } from '../shared/folded.js';
@@ -141,58 +143,46 @@ export class Maintenance {
     const files = JSON.parse(batch.files_json);
     const back = (returned, details = {}) => ({ state: 'returned', result: { returned, ...details } });
     // Project configuration in the batch (admins only, see submit): every gate and the compile run
-    // under the configuration the batch commits, and the worker reads it back after the merge.
+    // under the configuration the batch commits, in a copy: main's units and the batches verifying
+    // meanwhile keep main's. The worker reads it back after the merge.
     const configPaths = projectConfigPaths(this.project);
     const changesConfig = configPaths.some((f) => Object.hasOwn(files, f));
     if (changesConfig && configPaths.some((f) => files[f] === null)) return back('project configuration files cannot be deleted');
-    let batchProject;
+    if (!changesConfig) return this.verifyAndMergeWith(batch, files, back, this.project, this.verifier, false);
+    let project;
     try {
-      batchProject = changesConfig ? loadProject(this.repo.dir, (f) => (Object.hasOwn(files, f) ? files[f] : this.repo.show('HEAD', f))) : null;
+      project = loadProject(this.repo.dir, (f) => (Object.hasOwn(files, f) ? files[f] : this.repo.show('HEAD', f)));
     } catch (e) {
       return back(`project configuration does not load: ${e.message}`);
     }
-    const mainProject = changesConfig ? { ...this.project } : null;
-    const swap = (p) => {
-      for (const key of Object.keys(this.project)) delete this.project[key];
-      Object.assign(this.project, p);
-    };
-    if (changesConfig) swap(batchProject);
-    let outcome;
-    try {
-      outcome = await this.verifyAndMergeWith(batch, files, back, changesConfig);
-      return outcome;
-    } finally {
-      if (changesConfig) {
-        swap(mainProject);
-        if (outcome?.state === 'merged') this.verifier.refreshProject(outcome.commit);
-      }
-    }
+    return this.verifyAndMergeWith(batch, files, back, project, this.verifier.withProject(project), true);
   }
 
-  async verifyAndMergeWith(batch, files, back, changesConfig) {
+  /** `project` and `verifier` are the batch's; this.project and this.verifier stay main's. */
+  async verifyAndMergeWith(batch, files, back, project, verifier, changesConfig) {
     const lintErrors = lintSubmission(files, {
-      allowedPaths: [...this.project.sourceDirs.map((d) => `${d}/**`), ...this.project.headerGlobs],
-      configPaths: projectConfigPaths(this.project),
-      limits: this.project.lintLimits,
-      allowedPragmas: this.project.allowedPragmas,
-      allowedAsm: this.project.allowedAsm,
+      allowedPaths: [...project.sourceDirs.map((d) => `${d}/**`), ...project.headerGlobs],
+      configPaths: projectConfigPaths(project),
+      limits: project.lintLimits,
+      allowedPragmas: project.allowedPragmas,
+      allowedAsm: project.allowedAsm,
       baseSize: (f) => this.repo.size('HEAD', f),
       trackedPaths: this.repo.trackedPaths('HEAD'),
       allowDeletions: true,
-      unitPrelude: this.project.unitPrelude,
+      unitPrelude: project.unitPrelude,
       baseText: (f) => this.repo.show('HEAD', f),
     });
     if (lintErrors.length) return back('rejected by the static gate', { lintErrors });
     if (!this.repo.isAncestor(batch.base_commit)) return back(`base commit ${batch.base_commit} is not part of main; sync and resubmit`);
-    const config = new Set(projectConfigPaths(this.project));
+    const config = new Set(projectConfigPaths(project));
     const sources = Object.fromEntries(Object.entries(files).filter(([f]) => !config.has(f)));
-    const textErrors = this.verifier.freeTextGate(sources, batch.base_commit);
+    const textErrors = verifier.freeTextGate(sources, batch.base_commit);
     if (textErrors.length) return back('the submission adds comments or strings that are not allowed', { lintErrors: textErrors });
-    const virtualized = this.verifier.virtualizedGate(sources, batch.base_commit, batch.user_id);
+    const virtualized = verifier.virtualizedGate(sources, batch.base_commit, batch.user_id);
     if (virtualized.length) return back(virtualizedSummary(virtualized), { virtualizedChanges: virtualized });
-    const dropped = this.verifier.droppedAnnotations(sources, batch.base_commit, [], batch.user_id);
+    const dropped = verifier.droppedAnnotations(sources, batch.base_commit, [], batch.user_id);
     if (dropped.length) return back(`removes the annotation of ${dropped.join(', ')}: a maintenance batch keeps every function annotated`, { droppedAnnotations: dropped });
-    const undefinedNames = this.verifier.undefinedGate(sources, batch.base_commit);
+    const undefinedNames = verifier.undefinedGate(sources, batch.base_commit);
     if (undefinedNames.length) return back(`declares functions that are defined nowhere: ${undefinedNames.join(', ')}`, { undefinedFunctions: undefinedNames });
 
     const startHead = this.repo.head();
@@ -201,22 +191,37 @@ export class Maintenance {
     // Configuration is committed as merged but never compiled or compared as source.
     const merged = { files: Object.fromEntries(Object.entries(mergedAll.files).filter(([f]) => !config.has(f))) };
     const mergedConfig = Object.fromEntries(Object.entries(mergedAll.files).filter(([f]) => config.has(f)));
-    const globalErrors = this.verifier.globalsGate(merged.files, startHead);
+    // What is committed is the configuration merged onto main, which may have moved since the base.
+    let reshaped = [];
+    if (changesConfig) {
+      try {
+        const committed = loadProject(this.repo.dir, (f) => mergedConfig[f] ?? this.repo.show(startHead, f));
+        for (const key of Object.keys(project)) delete project[key];
+        Object.assign(project, committed);
+        const tracked = new Set(this.repo.trackedPaths(startHead));
+        reshaped = reshapedUnits(this.project, project).filter((u) => tracked.has(u) && merged.files[u] !== null);
+        for (const u of reshaped) checkShape(project, u);
+      } catch (e) {
+        return back(`project configuration does not load: ${e.message}`);
+      }
+    }
+    const globalErrors = verifier.globalsGate(merged.files, startHead);
     if (globalErrors.length) return back('global variable rules (see globalErrors)', { globalErrors });
 
     // A moved unit (deleted here, added under another folder with the same file name) compiles with
     // the shape it had, not the one its new folder would infer: listed under its new path while this
     // batch is checked, and written to the build list with it on merge.
-    const moves = movedUnits(this.project.compile?.units, merged.files);
-    const listedBefore = this.project.compile?.units;
+    const moves = movedUnits(project.compile?.units, merged.files);
+    const listedBefore = project.compile?.units;
     const movedListing = moves.size ? withMovedUnits(listedBefore, moves) : null;
-    if (moves.size) this.project.compile.units = movedListing;
+    if (moves.size) project.compile.units = movedListing;
     let checked;
     try {
-      // Every unit the change can affect: the submitted ones, and every includer of a changed header.
-      checked = await this.verifier.check(merged.files, `maintenance-${batch.id}`, { dependents: true });
+      // Every unit the change can affect: the submitted ones, every includer of a changed header, and
+      // the units whose compile settings change.
+      checked = await verifier.check(merged.files, `maintenance-${batch.id}`, { dependents: true, extraUnits: reshaped });
     } finally {
-      if (moves.size) this.project.compile.units = listedBefore;
+      if (moves.size) project.compile.units = listedBefore;
     }
     const { check, rec, changedHeaders, cacheSnapshot } = checked;
     if (check.units.some((u) => u.timedOut)) throw new BuildRetryError(check, 'maintenance');
@@ -236,27 +241,29 @@ export class Maintenance {
     await this.verifier.refreshBaselines(check, merged.files, `maintenance-${batch.id}`);
     const forced = JSON.parse(batch.result_json ?? '{}').forced === true;
     const staleCheck = () => {
-      if (moves.size) this.project.compile.units = movedListing;
+      if (moves.size) project.compile.units = movedListing;
       try {
-        return this.repo.head() !== startHead || this.verifier.inputsChanged(check, cacheSnapshot, merged.files);
+        return this.repo.head() !== startHead || verifier.inputsChanged(check, cacheSnapshot, merged.files);
       } finally {
-        if (moves.size) this.project.compile.units = listedBefore;
+        if (moves.size) project.compile.units = listedBefore;
       }
     };
     const requeue = () => ({ state: 'queued', result: { note: 'main or comparison inputs changed while verifying; checking again', ...(forced && { forced: true }) } });
     if (staleCheck()) return requeue();
     // Link order as it will be: a moved unit under its new path.
-    if (moves.size) this.project.compile.units = movedListing;
+    if (moves.size) project.compile.units = movedListing;
     let regressions;
     try {
-      regressions = this.verifier.regressions(check, merged.files, moves);
+      regressions = verifier.regressions(check, merged.files, moves);
     } finally {
-      if (moves.size) this.project.compile.units = listedBefore;
+      if (moves.size) project.compile.units = listedBefore;
     }
     if (regressions.length && !forced) return back(`breaks ${regressions.length} function(s) that matched before`, { regressions });
     const changed = await this.changedFunctions(check, merged.files, startHead, moves);
     if (staleCheck()) return requeue();
-    if (changed.length && !forced) {
+    // Without a source change, other code is what new compile settings are for; the scores decide.
+    const configOnly = changesConfig && !Object.keys(merged.files).length;
+    if (changed.length && !forced && !configOnly) {
       return back(`changes the compiled code of ${changed.length} function(s): that is function work; submit those functions with their tasks`, { changedFunctions: changed.slice(0, 200) });
     }
     // Cancelled by its author while it compiled: nothing is committed.
@@ -264,27 +271,28 @@ export class Maintenance {
 
     // Commit like any merge; new units join the build list in the same commit.
     const author = this.store.get('SELECT name FROM users WHERE id = ?', batch.user_id).name;
-    const listFile = this.project.compileCommands ?? null;
+    const listFile = project.compileCommands ?? null;
     const deletedUnits = Object.keys(merged.files).filter((f) => isUnit(f) && merged.files[f] === null);
     const listBase = listFile ? (Object.hasOwn(mergedConfig, listFile) ? mergedConfig[listFile] : this.repo.show(startHead, listFile)) : null;
-    const shrunk = listFile && deletedUnits.length ? removeUnitsFromCompileCommands(this.project, listBase, deletedUnits) : null;
+    const shrunk = listFile && deletedUnits.length ? removeUnitsFromCompileCommands(project, listBase, deletedUnits) : null;
     const movedShapes = new Map([...moves].map(([to, from]) => [to, listedBefore[from]]));
     const listedOrder = Object.keys(listedBefore ?? {});
     const movedPlaces = new Map([...moves].map(([to, from]) => {
       const before = listedOrder.slice(0, listedOrder.indexOf(from)).reverse().find((u) => merged.files[u] !== null);
       return [to, before ?? null];
     }));
-    const grown = listFile ? addUnitsToCompileCommands(this.project, shrunk?.text ?? listBase, Object.keys(merged.files).filter((f) => isUnit(f) && merged.files[f] !== null), movedShapes, movedPlaces) : null;
+    const grown = listFile ? addUnitsToCompileCommands(project, shrunk?.text ?? listBase, Object.keys(merged.files).filter((f) => isUnit(f) && merged.files[f] !== null), movedShapes, movedPlaces) : null;
     const listed = grown ?? shrunk;
     const filesToCommit = listed ? { ...merged.files, ...mergedConfig, [listFile]: listed.text } : { ...merged.files, ...mergedConfig };
     const summary = String(batch.notes ?? '').split('\n')[0].slice(0, 120) || `${Object.keys(files).length} file(s)`;
     const message =
-      `Maintenance: ${summary}\n\nBatch #${batch.id} by ${author}: ${forced ? `forced by an admin (${regressions.length} lower score(s), ${changed.length} changed function(s))` : "no function's compiled code changes"}; checked with ${check.units.length} compiled unit(s)` +
+      `Maintenance: ${summary}\n\nBatch #${batch.id} by ${author}: ${forced ? `forced by an admin (${regressions.length} lower score(s), ${changed.length} changed function(s))` : changed.length ? `new compile settings change the code of ${changed.length} function(s), none for the worse` : "no function's compiled code changes"}; checked with ${check.units.length} compiled unit(s)` +
       `${changedHeaders.length ? `, including every includer of ${changedHeaders.join(', ')}` : ''}.\n${grown ? `Adds to the build: ${grown.added.join(', ')}\n` : ''}` +
       `${Object.values(merged.files).some((c) => c === null) ? `Deletes: ${Object.keys(merged.files).filter((f) => merged.files[f] === null).join(', ')}\n` : ''}`;
     const head = this.repo.head();
     const commit = this.repo.commitFiles(filesToCommit, message, `${author} <${author.replace(/[^A-Za-z0-9_.-]/g, '_')}@users.clank-together.invalid>`);
-    if (listed) this.project.compile.units = listed.units;
+    if (listed) project.compile.units = listed.units;
+    if (changesConfig) this.verifier.refreshProject(commit, { measured: true });
     for (const unit of deletedUnits) this.store.run('DELETE FROM unit_deps WHERE unit = ?', unit);
     dropUnitDefs(this.store, deletedUnits);
     // A moved unit takes what is recorded under its old path along: the functions that belong to it
@@ -305,7 +313,7 @@ export class Maintenance {
     this.log.info(`merged maintenance batch ${batch.id} as ${commit.slice(0, 10)}${forced ? ' (forced)' : ''}`);
     await this.merger.remeasureUnresolved(check, `maintenance-${batch.id}`);
     const mergeDisposition = commit === head ? 'already_on_main' : 'created_commit';
-    return { state: 'merged', commit, result: { mergeDisposition, units: check.units.length, changedHeaders, ...(forced && { forced: true, regressions, changedFunctions: changed.slice(0, 200) }) } };
+    return { state: 'merged', commit, result: { mergeDisposition, units: check.units.length, changedHeaders, ...(forced && { forced: true, regressions }), ...((forced || changed.length > 0) && { changedFunctions: changed.slice(0, 200) }) } };
   }
 
   /** Whether the batch was cancelled (td cancel) while it was being verified. */

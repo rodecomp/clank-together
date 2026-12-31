@@ -200,6 +200,34 @@ export function unitSettings(project, file) {
   return { cflags, toolchain, env: {}, preprocessToStdout: project.preprocessToStdout === true };
 }
 
+/**
+ * Listed units that compile differently under `next` than under `prev`: other flags, toolchain or
+ * environment, or new to the build list. Renumbering the shapes changes none. A unit whose settings
+ * do not resolve on either side counts, so the change that repairs it does too.
+ */
+export function reshapedUnits(prev, next) {
+  const settings = (project, unit) => (shapeResolves(project, unit) ? JSON.stringify(unitSettings(project, unit)) : null);
+  return Object.keys(next.compile?.units ?? {}).filter((unit) => {
+    if (prev.compile?.units?.[unit] === undefined) return true;
+    const now = settings(next, unit);
+    return now === null || now !== settings(prev, unit);
+  });
+}
+
+export function shapeResolves(project, unit) {
+  try {
+    checkShape(project, unit);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Throws when a listed unit names a shape, or its shape a toolchain, that does not exist. */
+export function checkShape(project, unit) {
+  if (!Array.isArray(unitSettings(project, unit).cflags)) throw new Error(`${unit}: no such compile shape: ${project.compile.units[unit]}`);
+}
+
 /** Repo-relative paths of all source files (forward slashes). */
 export function listSources(repoDir, project, { unitsOnly = false } = {}) {
   // With exact compile commands, the build's own unit list is authoritative.

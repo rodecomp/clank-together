@@ -276,6 +276,25 @@ test('FF reloads compile-command paths and invalidates old checks before mainten
   assert.equal(ctx.store.get('SELECT COUNT(*) AS n FROM batch_checks').n, 0);
 });
 
+test('compile settings that arrive through the remote leave the units they change owed a measurement', async (t) => {
+  const r = repositories(t);
+  const { ctx } = serverFixture(t, r);
+  const decomp = { name: 'before', sourceDirs: ['src'], includeDirs: [], headerGlobs: [], compileCommands: 'data/compile.json' };
+  const list = (a) => ({ shapes: [['/one'], ['/two']], units: { 'src/a.cpp': a, 'src/b.cpp': 0, 'src/gone.cpp': a } });
+  const owed = [];
+  ctx.verifier.remeasureOwed = function () { owed.push([...this.owedUnits].sort()); this.owedUnits = new Set(); };
+  const sync = () => { ctx.verifier.needsSync = true; ctx.verifier.pump(); };
+  r.advance({ 'data/decomp.json': decomp, 'data/compile.json': list(0), 'src/a.cpp': 'int a;\n', 'src/b.cpp': 'int b;\n' });
+  sync();
+  owed.length = 0;
+  r.advance({ 'data/compile.json': list(9) });
+  sync();
+  assert.equal(ctx.verifier.syncError, null, 'a shape that does not exist does not stop synchronization');
+  r.advance({ 'data/compile.json': list(1) });
+  sync();
+  assert.deepEqual(owed, [['src/a.cpp']], 'owed once its shape exists');
+});
+
 test('split web serves only published config and lock snapshots, even during an unpublished FF', async (t) => {
   const r = repositories(t);
   const { ctx } = serverFixture(t, r);

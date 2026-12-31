@@ -2071,6 +2071,78 @@ test('maintenance: a moved unit keeps its compile flags, functions and claims; t
   }
 });
 
+test('maintenance: a compile settings change compiles the units it reshapes and records their scores', async () => {
+  const admin = await activeUser('cfgadmin', 'admin');
+  const unit = 'src/cfg/shaped.cpp';
+  const other = 'src/cfg/other.cpp';
+  const listFile = 'data/compile.json';
+  const v = ctx.store.currentVersion();
+  const fid = ctx.store.ensureSymbol({ kind: 'function', versionId: v.id, addr: 0x402b00, size: 8, unit }).symbol.id;
+  ctx.tasks.generate();
+  const decomp = ctx.repo.show('HEAD', 'data/decomp.json');
+  const shapes = [['/old'], ['/better'], ['/worse'], ['/broken']];
+  const list = (shape, more = {}) => JSON.stringify({ shapes, units: { [unit]: shape, [other]: 0 }, ...more }, null, 1);
+  ctx.repo.commitFiles({
+    [unit]: `// FUNCTION: ${fid}\nint sf() { return 1; }\n`, [other]: 'int other;\n', [listFile]: list(0),
+    'data/decomp.json': JSON.stringify({ ...JSON.parse(decomp), compileCommands: listFile }),
+  }, 'seed shapes', 'x <x@y.invalid>');
+  ctx.verifier.refreshProject(undefined, { measured: true });
+  ctx.store.run(`INSERT INTO func_status (symbol_id, file, status, score, commit_hash, updated_at, confirmed, code_hash) VALUES (?, ?, 'mismatch', 0.5, 'x', ?, 0, '/old')`, fid, unit, now());
+
+  // Stubbed compiler: the flags decide the code and the score.
+  const scores = { '/old': 0.5, '/better': 1, '/worse': 0.2 };
+  let built = [];
+  let mainDuring = null;
+  const realCheck = ctx.verifier.check;
+  ctx.verifier.check = async function (files, job, { onlyUnits = null, extraUnits = [] } = {}) {
+    const names = onlyUnits ?? [...Object.keys(files).filter((f) => f.endsWith('.cpp')), ...extraUnits];
+    if (/^maintenance-\d+$/.test(job)) {
+      built = names;
+      mainDuring = ctx.project.compile.units[unit];
+    }
+    const units = names.map((file) => {
+      const flag = unitSettings(this.project, file).cflags[0];
+      const score = scores[flag];
+      const functions = file === unit && score ? [{ id: fid, status: score === 1 ? STATUS.EXACT : STATUS.MISMATCH, score, file, codeHash: flag, effectiveHash: flag, relocations: [], size: { ours: 8, original: 8 } }] : [];
+      return { file, compiled: flag !== '/broken', log: 'error', lintErrors: [], unannotated: [], bindings: {}, inferred: [], includes: [], errors: [], functions };
+    });
+    return { check: { annotationErrors: [], units }, rec: { conflicts: [], unknown: [], learned: [], learnedAddresses: [] }, changedHeaders: [], units: names };
+  };
+  const send = async (text) => {
+    const r = await call('POST', '/api/maintenance', { baseCommit: ctx.repo.head(), files: { [listFile]: text }, notes: 'shape' }, admin);
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    return waitFor(async () => { const st = (await call('GET', `/api/batches/${r.body.batchId}`, null, admin)).body; return !['queued', 'verifying'].includes(st.state) && st; });
+  };
+  const status = () => ctx.store.get('SELECT status, score FROM func_status WHERE symbol_id = ?', fid);
+  try {
+    const head = ctx.repo.head();
+    const worse = await send(list(2));
+    assert.equal(worse.state, 'returned', 'a lower score goes back');
+    assert.equal(worse.result.regressions[0].id, fid);
+    assert.match((await send(list(3))).result.returned, /compilation failed/);
+    assert.match((await send(list(9))).result.returned, /no such compile shape: 9/);
+    assert.equal(ctx.repo.head(), head, 'nothing was committed');
+    assert.equal(status().score, 0.5);
+
+    const better = await send(list(1));
+    assert.equal(better.state, 'merged', JSON.stringify(better));
+    assert.deepEqual(built, [unit], 'only the unit whose flags change');
+    assert.equal(mainDuring, 0, "main's settings stand while the batch compiles");
+    assert.deepEqual(better.result.changedFunctions.map((c) => c.id), [fid]);
+    assert.deepEqual({ ...status() }, { status: 'exact', score: 1 });
+    assert.equal(ctx.project.compile.units[unit], 1, 'the worker compiles with the new settings');
+
+    // The same flags under another number compile nothing.
+    const renumbered = await send(JSON.stringify({ shapes: [['/better'], ['/old']], units: { [unit]: 0, [other]: 1 } }, null, 1));
+    assert.equal(renumbered.state, 'merged', JSON.stringify(renumbered));
+    assert.deepEqual(built, []);
+  } finally {
+    ctx.verifier.check = realCheck;
+    ctx.repo.commitFiles({ 'data/decomp.json': decomp }, 'restore configuration', 'x <x@y.invalid>');
+    ctx.verifier.refreshProject(undefined, { measured: true });
+  }
+});
+
 test('admin symbol corrections: size and name; a global is retired only once main no longer annotates it', async () => {
   const maintainer = await activeUser('symmaint', 'maintainer');
   const contributor = await activeUser('symcontrib');

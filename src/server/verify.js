@@ -13,7 +13,7 @@ import { unannotatedErrors } from '../shared/unannotated.js';
 import { checkUnits, inputsCurrent } from '../shared/check.js';
 import { reconcile } from '../shared/reconcile.js';
 import { STATUS, sameOriginal, resolvedEffectiveHash, resolvedEffectiveParts } from '../shared/compare.js';
-import { listSources, isUnit, unitSettings, loadProject, loadToolchainLock, scanAnnotations } from '../shared/project.js';
+import { listSources, isUnit, unitSettings, loadProject, loadToolchainLock, reshapedUnits, shapeResolves, scanAnnotations } from '../shared/project.js';
 import { changedNames, unitsMentioning, virtualNames } from './affected.js';
 import { undefinedDeclarations } from './undefined.js';
 import { sourceIncluders } from './includers.js';
@@ -271,6 +271,8 @@ export class Verifier {
       );
       this.store.run('UPDATE attempts SET batch_id = ? WHERE id = ?', Number(b.lastInsertRowid), a.id);
     }
+    // Units a stopped worker still owed a second measurement (remeasureUnresolved).
+    this.owedUnits = new Set(this.store.all(`SELECT DISTINCT file FROM func_status WHERE status = 'match_unresolved' AND file IS NOT NULL`).map((r) => r.file));
     this.timer = setInterval(() => { try { this.pump(); } catch (e) { console.error(`verify pump: ${e.message}`); } }, 2000);
     this.pump();
   }
@@ -313,8 +315,16 @@ export class Verifier {
     return this.syncPending || !!this.syncError;
   }
 
-  /** Read one immutable commit, including a newly selected compile-command path. */
-  refreshProject(head = this.repo.head(), { invalidateChecks = true } = {}) {
+  /** This verifier under another project configuration; the lanes sharing this one keep theirs. */
+  withProject(project) {
+    return Object.create(this, { project: { value: project, writable: true, enumerable: true } });
+  }
+
+  /**
+   * Read one immutable commit, including a newly selected compile-command path. Units it compiles
+   * differently are owed a measurement, unless the caller recorded them already (`measured`).
+   */
+  refreshProject(head = this.repo.head(), { invalidateChecks = true, measured = false } = {}) {
     if (this.projectHead === head) return false;
     const readFile = (file) => this.repo.showMany(head, [file]).get(file);
     const project = loadProject(this.repo.dir, readFile);
@@ -322,6 +332,10 @@ export class Verifier {
     const digest = lock[project.toolchain]?.clSha256 ?? null;
     const changed = JSON.stringify(project) !== JSON.stringify(this.project) || JSON.stringify(lock) !== JSON.stringify(this.config.toolchainLock);
     if (changed) {
+      if (invalidateChecks && !measured) {
+        const tracked = new Set(this.repo.trackedPaths(head));
+        this.owedUnits = new Set([...(this.owedUnits ?? []), ...reshapedUnits(this.project, project).filter((u) => tracked.has(u) && shapeResolves(project, u))]);
+      }
       // Every component holds this same object; remove obsolete optional settings as well.
       for (const key of Object.keys(this.project)) delete this.project[key];
       Object.assign(this.project, project);
@@ -438,7 +452,10 @@ export class Verifier {
         return row;
       });
       if (!b) {
-        if (!this.running && !this.merger?.busy && !this.checks?.running) this.refreshCorrectedSize();
+        if (!this.running && !this.merger?.busy && !this.checks?.running) {
+          if (this.owedUnits?.size) this.remeasureOwed();
+          else this.refreshCorrectedSize();
+        }
         return;
       }
       this.running++;
@@ -943,13 +960,37 @@ export class Verifier {
    * main, compiled again, resolves every reference (and can then prove EH handlers whose metadata
    * reaches those symbols). Measures the units that recorded such functions once more, and those
    * with a mismatch whose references became known the same way (compare.js namesReferences).
+   * When main moves meanwhile the result is discarded: those units stay owed, and are measured with
+   * the next merge's or once the lanes are idle.
    */
   async remeasureUnresolved(check, jobName) {
-    const units = [...new Set(check.units.flatMap((u) => (u.compiled && u.functions.some((f) => f.status === STATUS.UNRESOLVED || f.namesReferences) ? [u.file] : [])))];
-    return units.length ? this.remeasure(units, `remeasure-${jobName}`) : 0;
+    const units = [...new Set([
+      ...check.units.flatMap((u) => (u.compiled && u.functions.some((f) => f.status === STATUS.UNRESOLVED || f.namesReferences) ? [u.file] : [])),
+      ...(this.owedUnits ?? []),
+    ])];
+    this.owedUnits = new Set();
+    if (!units.length) return 0;
+    let changed;
+    try {
+      changed = await this.remeasure(units, `remeasure-${jobName}`);
+    } catch (e) {
+      // A unit that does not build must not cost the others their measurement.
+      if (e instanceof BuildRetryError) this.owedUnits = new Set(units.filter((u) => !e.diagnostic.files.includes(u)));
+      throw e;
+    }
+    if (changed == null) for (const u of units) this.owedUnits.add(u);
+    return changed ?? 0;
   }
 
-  /** Compiles `units` as main has them (once per main commit) and records what they build. */
+  remeasureOwed() {
+    this.running++;
+    this.remeasureUnresolved({ units: [] }, 'owed')
+      .catch((e) => this.log.error(`remeasuring owed units: ${e.message}`))
+      .finally(() => { this.running--; });
+  }
+
+  /** Compiles `units` as main has them (once per main commit) and records what they build.
+   * Null when main or the comparison inputs changed meanwhile: nothing was recorded. */
   async remeasure(files, jobName) {
     const head = this.repo.head();
     const version = this.store.currentVersion().id;
@@ -959,7 +1000,7 @@ export class Verifier {
     if (!units.length) return 0;
     const { check: main, rec, cacheSnapshot } = await this.check({}, jobName, { onlyUnits: units, lint: false });
     if (main.units.some((u) => !u.compiled || u.timedOut)) throw new BuildRetryError(main, 'baseline');
-    if (this.repo.head() !== head || this.store.currentVersion().id !== version || this.inputsChanged(main, cacheSnapshot, {})) return 0;
+    if (this.repo.head() !== head || this.store.currentVersion().id !== version || this.inputsChanged(main, cacheSnapshot, {})) return null;
     const compiled = new Set(main.units.filter((u) => u.compiled).map((u) => u.file));
     const addressOf = boundAddresses(main, this.store.symbolMap(version));
     const hardConflicts = hardReferenceConflicts(rec);

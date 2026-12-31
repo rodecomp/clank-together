@@ -438,6 +438,13 @@ The separate web process adopts only the published snapshot, never partially
 updated working-tree configuration. Direct uncommitted configuration changes are
 not loaded this way; commit them, or restart web and worker when no remote is used.
 
+A maintenance batch that changes the compile settings (admins only) compiles every unit whose
+flags, toolchain or environment change, or that joins the build list, with the new settings, and
+records the scores on merge. A unit that no longer compiles or a function that scores lower sends
+it back (`--force` accepts lower scores). A batch of configuration alone may change compiled code;
+the result lists it under `changedFunctions`. Settings that arrive through the git remote instead
+are not gated: the worker measures the units they change once its lanes are idle.
+
 
 ## Building td
 
