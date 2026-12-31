@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:config-reshape-59c10fc
+    image: rodecomp/server:compile-cache-60a1dbd
   worker:
-    image: rodecomp/server:config-reshape-59c10fc
+    image: rodecomp/server:compile-cache-60a1dbd
