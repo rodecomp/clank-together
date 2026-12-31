@@ -35,3 +35,26 @@ test('a header rewritten during the compile files nothing under its new contents
   store(cache(), base, startedMs);
   assert.equal(cache().restore('k', base, { wantPre: false, root: '/job' }), null);
 });
+
+test('pruning drops the manifests of dropped outputs and keeps one restored since', (t) => {
+  const { base, cache } = setup(t);
+  const c = cache();
+  const put = (key, text, ageMs) => {
+    for (const ext of ['.obj', '.cod']) fs.writeFileSync(base + ext, text.repeat(300_000));
+    c.store(key, base, { includes: ['a.h'], log: '', hasPre: false, root: '/job' });
+    const { out } = c.readManifest(key)[0];
+    const at = new Date(Date.now() - ageMs);
+    fs.utimesSync(path.join(c.dir, 'objects', out.slice(0, 2), out), at, at);
+    fs.utimesSync(c.manifestFile(key), at, at);
+  };
+  put('aa', 'a', 3 * 3600_000);
+  put('bb', 'b', 2 * 3600_000);
+  put('cc', 'c', 3600_000);
+  const restore = (key) => c.restore(key, base, { wantPre: false, root: '/job' });
+  assert.ok(restore('aa')); // oldest when stored, but used last
+  c.capMb = 1.5; // room for two of the three
+  c.prune();
+  assert.ok(!fs.existsSync(c.manifestFile('bb')));
+  assert.ok(restore('aa'));
+  assert.ok(restore('cc'));
+});

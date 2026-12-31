@@ -161,6 +161,7 @@ export class CompileCache {
       try {
         const now = new Date();
         fs.utimesSync(dir, now, now); // LRU mark for pruning
+        fs.utimesSync(this.manifestFile(key), now, now); // never older than an output it still needs
         for (const ext of ['.obj', '.cod', ...(wantPre ? ['.i'] : [])]) fs.copyFileSync(path.join(dir, `out${ext}`), outBase + ext);
         const log = fs.readFileSync(path.join(dir, 'out.log'), 'utf8').split('${JOB}').join(root);
         return { log };
@@ -213,7 +214,10 @@ export class CompileCache {
     }
   }
 
-  /** Drops least recently used outputs above the size cap; runs at most hourly per machine. */
+  /**
+   * Drops least recently used outputs above the size cap, then the manifests last used before the
+   * oldest output left; runs at most hourly per machine.
+   */
   prune() {
     if (!this.enabled) return;
     const stamp = path.join(this.dir, 'pruned');
@@ -237,11 +241,28 @@ export class CompileCache {
         }
       }
       all.sort((x, y) => x.used - y.used);
-      for (const e of all) {
-        if (total <= cap) break;
-        fs.rmSync(e.dir, { recursive: true, force: true });
-        total -= e.size;
+      let dropped = 0;
+      for (; dropped < all.length && total > cap; dropped++) {
+        fs.rmSync(all[dropped].dir, { recursive: true, force: true });
+        total -= all[dropped].size;
       }
+      if (dropped < all.length) this.pruneManifests(all[dropped].used);
     } catch {}
+  }
+
+  /**
+   * Storing or restoring through a manifest marks it, so one older than every output left was not
+   * used since. Another manifest may have kept its output: losing it then costs one compile.
+   */
+  pruneManifests(before) {
+    const root = path.join(this.dir, 'manifests');
+    for (const a of fs.existsSync(root) ? fs.readdirSync(root) : []) {
+      for (const b of fs.readdirSync(path.join(root, a))) {
+        const file = path.join(root, a, b);
+        try {
+          if (fs.statSync(file).mtimeMs < before) fs.unlinkSync(file);
+        } catch {} // in use, or already gone
+      }
+    }
   }
 }
