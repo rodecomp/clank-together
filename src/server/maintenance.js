@@ -15,6 +15,7 @@ import { isUnit, addUnitsToCompileCommands, removeUnitsFromCompileCommands, move
 import { bestResults, BuildRetryError, compilerCrashed, deferBuild, clearBuildRetry, boundAddresses, virtualizedSummary } from './verify.js';
 import { resolvedEffectiveHash, resolvedEffectiveParts, hashEffectiveParts } from '../shared/compare.js';
 import { foldedErrors } from '../shared/folded.js';
+import { sourceRenames, renamedSymbols, confirmedRenames } from '../shared/renames.js';
 import { dropUnitDefs, duplicateDefinitions, duplicateSummary, missingDefinitions, missingSummary, moveUnitDefs } from './linked.js';
 
 /**
@@ -214,12 +215,13 @@ export class Maintenance {
     const moves = movedUnits(project.compile?.units, merged.files);
     const listedBefore = project.compile?.units;
     const movedListing = moves.size ? withMovedUnits(listedBefore, moves) : null;
+    const renames = this.renames(merged.files, startHead);
     if (moves.size) project.compile.units = movedListing;
     let checked;
     try {
       // Every unit the change can affect: the submitted ones, every includer of a changed header, and
       // the units whose compile settings change.
-      checked = await verifier.check(merged.files, `maintenance-${batch.id}`, { dependents: true, extraUnits: reshaped });
+      checked = await verifier.check(merged.files, `maintenance-${batch.id}`, { dependents: true, extraUnits: reshaped, renames });
     } finally {
       if (moves.size) project.compile.units = listedBefore;
     }
@@ -243,7 +245,7 @@ export class Maintenance {
     const staleCheck = () => {
       if (moves.size) project.compile.units = movedListing;
       try {
-        return this.repo.head() !== startHead || verifier.inputsChanged(check, cacheSnapshot, merged.files);
+        return this.repo.head() !== startHead || verifier.inputsChanged(check, cacheSnapshot, merged.files, renames);
       } finally {
         if (moves.size) project.compile.units = listedBefore;
       }
@@ -295,6 +297,7 @@ export class Maintenance {
     if (changesConfig) this.verifier.refreshProject(commit, { measured: true });
     for (const unit of deletedUnits) this.store.run('DELETE FROM unit_deps WHERE unit = ?', unit);
     dropUnitDefs(this.store, deletedUnits);
+    const learnedNames = renames.size ? confirmedRenames(renames, check, this.store.symbolMap(this.store.currentVersion().id)) : renames;
     // A moved unit takes what is recorded under its old path along: the functions that belong to it
     // (their tasks and regions follow symbols.unit) and file region claims.
     this.store.tx(() => {
@@ -303,6 +306,13 @@ export class Maintenance {
         moveUnitDefs(this.store, to, from);
         this.store.run(`UPDATE OR IGNORE region_claims SET key = ? WHERE kind = 'unit' AND key = ?`, to, from);
         this.store.run(`DELETE FROM region_claims WHERE kind = 'unit' AND key = ?`, from);
+      }
+      // Together, before the check's own names are learned: a name that moved to another symbol
+      // still belongs to its previous owner there, and would not be learned.
+      for (const [id, decorated] of learnedNames) {
+        const old = this.store.get('SELECT decorated FROM symbols WHERE id = ?', id)?.decorated ?? null;
+        this.store.run('UPDATE symbols SET decorated = ? WHERE id = ?', decorated, id);
+        this.store.event('symbol_renamed', batch.user_id, { id, old, decorated, commit });
       }
       this.merger.applyCheckToDatabase(check, rec, commit, batch.user_id, { comparisonVersion: cacheSnapshot?.version });
     });
@@ -314,6 +324,13 @@ export class Maintenance {
     await this.merger.remeasureUnresolved(check, `maintenance-${batch.id}`);
     const mergeDisposition = commit === head ? 'already_on_main' : 'created_commit';
     return { state: 'merged', commit, result: { mergeDisposition, units: check.units.length, changedHeaders, ...(forced && { forced: true, regressions }), ...((forced || changed.length > 0) && { changedFunctions: changed.slice(0, 200) }) } };
+  }
+
+  /** ID -> decorated name the change gives to symbols the database knows (renames.js). */
+  renames(files, head) {
+    const found = sourceRenames(Object.fromEntries(this.repo.showMany(head, Object.keys(files))), files);
+    if (!found.definitions.size && !found.types.size) return new Map();
+    return renamedSymbols(this.store.symbolMap(this.store.currentVersion().id), found);
   }
 
   /** Whether the batch was cancelled (td cancel) while it was being verified. */

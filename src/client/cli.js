@@ -438,6 +438,7 @@ connect your AI with:  td connect --workspace "${ws.dir}"`);
     }
     case 'config': {
       // td config                    show settings (token hidden)
+      // td config <key>              show one
       // td config <key> <value>      set one, e.g. `td config ghidraHome D:\ghidra_12.2_PUBLIC`
       // td config token <token>      add or replace the API token (checked with the server)
       const [key, value] = args;
@@ -452,6 +453,7 @@ connect your AI with:  td connect --workspace "${ws.dir}"`);
         ws.save();
         return print(`token saved: you take part as ${me.name} (${me.role}). Restart your AI session so its MCP server picks it up.`);
       }
+      if (value === undefined) return print(`${key} = ${ws.config[key] ?? '(not set)'}`);
       ws.config[key] = value;
       ws.save();
       return print(`${key} = ${value}`);

@@ -12,6 +12,8 @@ import { offsetErrors } from '../shared/offsets.js';
 import { unannotatedErrors } from '../shared/unannotated.js';
 import { checkUnits, inputsCurrent } from '../shared/check.js';
 import { reconcile } from '../shared/reconcile.js';
+import { withRenames } from '../shared/renames.js';
+import { decoratedNameIndex } from '../shared/local-constructors.js';
 import { STATUS, sameOriginal, resolvedEffectiveHash, resolvedEffectiveParts } from '../shared/compare.js';
 import { listSources, isUnit, unitSettings, loadProject, loadToolchainLock, reshapedUnits, shapeResolves, scanAnnotations } from '../shared/project.js';
 import { changedNames, unitsMentioning, virtualNames } from './affected.js';
@@ -516,7 +518,9 @@ export class Verifier {
   // targets: the functions being judged; the units that emit them are compiled too (a header's inline
   // function exists only in units that use it; a Win32/ copy is compiled out of the x64 build).
   // extraUnits: compiled on top of the selected ones (the units whose copies take over, see below).
-  async check(files, jobName, { allUnits = false, timeoutMs = null, dependents = true, lint = true, onlyUnits = null, targets = null, cachedUnits = [], unitOrder = null, extraUnits = [] } = {}) {
+  // renames: ID -> decorated name the change gives a known symbol (renames.js), used instead of the
+  // database's.
+  async check(files, jobName, { allUnits = false, timeoutMs = null, dependents = true, lint = true, onlyUnits = null, targets = null, cachedUnits = [], unitOrder = null, extraUnits = [], renames = null } = {}) {
     const changedHeaders = Object.keys(files).filter((f) => !isUnit(f));
     const submittedUnits = Object.keys(files).filter((f) => isUnit(f) && files[f] !== null);
     const units = new Set(onlyUnits ?? submittedUnits);
@@ -580,8 +584,8 @@ export class Verifier {
     for (const u of extraUnits) units.add(u);
 
     const v = this.store.currentVersion();
-    const symbols = this.store.symbolMap(v.id);
-    const nameIndex = this.store.nameIndex();
+    const symbols = withRenames(this.store.symbolMap(v.id), renames);
+    const nameIndex = this.knownNames(symbols, renames);
     const scan = scanAnnotations(this.repo.dir, this.project, files);
     const cacheSnapshot = this.checkSnapshot(files, { version: v, symbols, scan });
     const jobDir = path.join(this.jobsDir, jobName);
@@ -620,7 +624,7 @@ export class Verifier {
       const takingOver = onlyUnits || allUnits ? [] : this.unmeasuredOwners(check, files);
       if (takingOver.length) {
         this.log.info(`${jobName}: also compiling ${takingOver.join(', ')}, whose copies the linker would keep`);
-        return await this.check(files, jobName, { timeoutMs, dependents, lint, targets, cachedUnits, extraUnits: [...extraUnits, ...takingOver] });
+        return await this.check(files, jobName, { timeoutMs, dependents, lint, targets, cachedUnits, extraUnits: [...extraUnits, ...takingOver], renames });
       }
       // Reconciliation mutates statuses; retries must start with compiler analysis, not a prior
       // batch-wide upgrade whose supporting unit may have changed.
@@ -768,9 +772,14 @@ export class Verifier {
     };
   }
 
-  /** The names the units of one check are compared with: the database's, then each unit's GLOBAL bindings in order (check.js). */
-  comparisonNames(units) {
-    const names = new Map(this.store.nameIndex());
+  /** Decorated name -> ID, as the database has it or as `renames` leaves it (`symbols` has them applied). */
+  knownNames(symbols, renames = null) {
+    return renames?.size ? decoratedNameIndex(symbols.values()) : this.store.nameIndex();
+  }
+
+  /** The names the units of one check are compared with: the known ones, then each unit's GLOBAL bindings in order (check.js). */
+  comparisonNames(units, known = this.store.nameIndex()) {
+    const names = new Map(known);
     for (const u of units) for (const [name, id] of u.globalBindings ?? []) if (!names.has(name)) names.set(name, id);
     return names;
   }
@@ -779,11 +788,11 @@ export class Verifier {
    * Whether what `check` was compared with has changed since it was captured (a symbol correction,
    * a name another merge learned, a new target): its analysis must not be evaluated or committed.
    */
-  inputsChanged(check, cacheSnapshot, files) {
+  inputsChanged(check, cacheSnapshot, files, renames = null) {
     if (!cacheSnapshot) return false;
     if (cacheSnapshot.context !== this.checkContext(files)) return true;
-    const symbols = this.store.symbolMap(this.store.currentVersion().id);
-    const names = this.comparisonNames(check.units);
+    const symbols = withRenames(this.store.symbolMap(this.store.currentVersion().id), renames);
+    const names = this.comparisonNames(check.units, this.knownNames(symbols, renames));
     return check.units.some((u) => !inputsCurrent(u, symbols, names));
   }
 
