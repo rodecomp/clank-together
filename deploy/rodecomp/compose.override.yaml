@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:placeholder-paths-e06ca19
+    image: rodecomp/server:winsock-import-fa25e9c
   worker:
-    image: rodecomp/server:placeholder-paths-e06ca19
+    image: rodecomp/server:winsock-import-fa25e9c
