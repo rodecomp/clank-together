@@ -623,6 +623,13 @@ test('a function no unit is known to define keeps the best-copy rule', () => {
   }
 });
 
+test('a merge names the Winsock import FD_ISSET calls, but no compiler helper', () => {
+  const unknown = [{ decorated: '___WSAFDIsSet@8', addr: 0x401c00 }, { decorated: '___delayLoadHelper2@8', addr: 0x401c10 }, { decorated: '__ehhandler$?f@@YAXXZ', addr: 0x401c20 }];
+  ctx.merger.applyCheckToDatabase({ units: [] }, { conflicts: [], unknown, learned: [], learnedAddresses: [] }, ctx.repo.head(), null);
+  const named = unknown.filter((u) => ctx.store.get('SELECT 1 FROM symbols WHERE decorated = ?', u.decorated)).map((u) => u.decorated);
+  assert.deepEqual(named, ['___WSAFDIsSet@8']);
+});
+
 test('/api/symbols carries the linked unit of each function', async () => {
   const v = ctx.store.currentVersion();
   const decorated = '?snap@@YAHXZ';

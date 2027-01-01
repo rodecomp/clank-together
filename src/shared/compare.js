@@ -348,9 +348,10 @@ function procText(proc) {
 /**
  * Compiler-made code that has no source line of its own: scalar/vector deleting destructors,
  * thunks, EH handlers and funclets (__ehhandler$, __unwindfunclet$, __catch$), CRT helpers.
+ * Not Winsock's __WSAFDIsSet, which FD_ISSET calls: an import like any other.
  */
 export function isCompilerGenerated(name) {
-  return /^\?\?_[GEH]|^__|^\$|^_\$E/.test(name);
+  return /^\?\?_[GEH]|^__(?!_WSAFDIsSet@8$)|^\$|^_\$E/.test(name);
 }
 
 // VC9 emits no line table for a deleting destructor; v142 gives it the line of the destructor it
