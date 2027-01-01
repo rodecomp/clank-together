@@ -5,7 +5,7 @@ import { now } from './db.js';
 import { hasRole } from './accounts.js';
 import { hex } from '../shared/annotations.js';
 import { groupFor } from './grouping.js';
-import { normalizeRepoPath } from '../shared/lint.js';
+import { normalizeRepoPath, placeholderPathError } from '../shared/lint.js';
 import { settleBatch, LIVE_STATES, dropMergeData } from './batches.js';
 import { virtualizedFunctions } from '../shared/virtualized.js';
 
@@ -256,6 +256,8 @@ export class Tasks {
         if (!unit || !this.project.sourceDirs.some((d) => unit.startsWith(`${d}/`)) || !/\.(c|cc|cpp|cxx)$/i.test(unit) || unit.split('/').includes('..')) {
           throw new HttpError(400, `${sym.id}: unit must be a .cpp/.c file under ${this.project.sourceDirs.join(', ')}`);
         }
+        const placeholder = placeholderPathError(unit);
+        if (placeholder) throw new HttpError(400, `${sym.id}: ${placeholder}`);
         const name = a.name == null ? null : String(a.name).trim();
         if (name && !PLACE_NAME_RE.test(name)) throw new HttpError(400, `${sym.id}: a name may only use C++ identifiers, scopes (::) and template arguments`);
         this.store.run('UPDATE symbols SET unit = ? WHERE id = ?', unit, sym.id);

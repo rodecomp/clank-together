@@ -181,6 +181,22 @@ test('the UCRT _malloca expansion passes; other __pragma in project code does no
   assert.ok(lintSubmission({ 'src/player.cpp': `void f(unsigned n) { void* p = ${malloca}; }` }, allowed).some((e) => /__pragma/.test(e.message)), 'written by hand in the source');
 });
 
+test('new placeholder paths are rejected; ones main tracks can still be edited and deleted', () => {
+  const opts = { allowedPaths: ['src/**'] };
+  for (const file of ['src/Unplaced/Foo.cpp', 'src/unplaced.cpp', 'src/net/Range_422566.cpp', 'src/net/Range_422566.h', 'src/range_0x422566_0x422989.cpp', 'src/Linkage/src/Range_422566.cpp.h']) {
+    const errors = lintSubmission({ [file]: 'int x;\n' }, opts);
+    assert.equal(errors.length, 1, file);
+    assert.match(errors[0].message, /placeholder path/, file);
+  }
+  for (const file of ['src/Range.cpp', 'src/Range_Check.cpp', 'src/Range_facade.cpp', 'src/Range_10.cpp', 'src/UnplacedItem.cpp', 'src/IpRange_422566.cpp']) {
+    assert.deepEqual(lintSubmission({ [file]: 'int x;\n' }, opts), [], file);
+  }
+  const old = 'src/Unplaced/Range_422566.cpp';
+  const tracked = { ...opts, trackedPaths: [old], allowDeletions: true };
+  assert.deepEqual(lintSubmission({ [old]: 'int x;\n' }, tracked), []);
+  assert.deepEqual(lintSubmission({ [old]: null }, tracked), []);
+});
+
 test('paths that differ from main or each other only by letter case are rejected', () => {
   const opts = { allowedPaths: ['src/**'], trackedPaths: ['src/Utility/MD5.cpp', 'src/Utility/MD5.h'] };
   const clash = lintSubmission({ 'src/Utility/Md5.cpp': 'int x;\n' }, opts);

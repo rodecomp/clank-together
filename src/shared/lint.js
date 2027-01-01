@@ -69,6 +69,18 @@ export function normalizeRepoPath(p) {
   return n;
 }
 
+/**
+ * Why a path names no real source file, or null: a folder or file called Unplaced, or one named after
+ * an address (Range_422566.cpp). Functions are filed by class or subsystem, never by where they lie.
+ */
+export function placeholderPathError(p) {
+  const placeholder = p.split('/').some((part) => {
+    const stem = part.split('.')[0];
+    return /^unplaced$/i.test(stem) || /^range_(?=[a-f_x]*\d)(?:0x)?[0-9a-f]{5,}(?:[_-](?:0x)?[0-9a-f]{5,})?$/i.test(stem);
+  });
+  return placeholder ? 'placeholder path: put the code in the source file it belongs to (an existing one, or a new one named after its class or subsystem), not in Unplaced or Range_<address>' : null;
+}
+
 const isDigit = (c) => c >= '0' && c <= '9';
 const isWord = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || isDigit(c) || c === '_';
 const RAW_PREFIX_RE = /^(?:u8|u|U|L)?R$/;
@@ -371,6 +383,8 @@ export function lintSubmission(files, { allowedPaths, configPaths = [], limits =
       errors.push({ file: n, message: 'content must be a string' });
       continue;
     }
+    const placeholder = tracked === n ? null : placeholderPathError(n);
+    if (placeholder) errors.push({ file: n, message: placeholder });
     const bytes = Buffer.byteLength(content, 'utf8');
     const base = baseSize(n) ?? (moved.has(n) ? baseSize(moved.get(n)) : null) ?? 0;
     total += Math.max(0, bytes - base);

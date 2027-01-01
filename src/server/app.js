@@ -621,7 +621,7 @@ export function createApp(ctx) {
   const groupNote = (n, group) => {
     if (!group || n < 1) return undefined;
     if (group.kind === 'range') {
-      return `These ${n} neighbouring functions are in no source file yet. Organize first: read them (td_decompile, td_disassemble; strings, __FILE__ in asserts and call targets show where they come from), decide which source file each belongs to (an existing one, or a new .cpp named after its class or subsystem), give them names if you can tell (Class::Method), and record that with td_place. Then port them file by file and submit as one batch.`;
+      return `These ${n} neighbouring functions are in no source file yet. Organize first: read them (td_decompile, td_disassemble; strings, __FILE__ in asserts and call targets show where they come from), decide which source file each belongs to (an existing one, or a new .cpp named after its class or subsystem; placeholder files such as Unplaced/ or Range_<address>.cpp are rejected), give them names if you can tell (Class::Method), and record that with td_place. Then port them file by file and submit as one batch.`;
     }
     return `You hold ${n} tasks of one ${group.kind} (${group.key}). Work through all of them, then submit them together as one batch (td_submit with every taskId).`;
   };
