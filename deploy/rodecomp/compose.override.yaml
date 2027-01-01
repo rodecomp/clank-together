@@ -1,5 +1,5 @@
 services:
   web:
-    image: rodecomp/server:rename-aware-d86fc68
+    image: rodecomp/server:placeholder-paths-e06ca19
   worker:
-    image: rodecomp/server:rename-aware-d86fc68
+    image: rodecomp/server:placeholder-paths-e06ca19
